@@ -7,7 +7,7 @@ DIST_DIR="$ROOT_DIR/src-tauri/addons/dist"
 TARGET="wasm32-unknown-unknown"
 
 echo "[AuraHiFi] Building Wasm add-ons ($TARGET --release)..."
-cargo build --manifest-path "$ADDONS_DIR/Cargo.toml" --target "$TARGET" --release
+cargo build --manifest-path "$ADDONS_DIR/Cargo.toml" --target "$TARGET" --target-dir "$ADDONS_DIR/target" --release
 
 # Build-to-dist mapping: crate_underscore_name:addon_dir_name
 FIRST_PARTY_ADDONS=(
