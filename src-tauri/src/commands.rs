@@ -2190,9 +2190,37 @@ mod tests {
     use super::*;
     use crate::state::InnerState;
 
+    fn sample_test_device() -> crate::models::AudioDeviceInfo {
+        crate::models::AudioDeviceInfo {
+            alsa_id: "hw:CARD=TestDAC,DEV=0".into(),
+            short_id: "hw:TestDAC,0".into(),
+            card_index: 0,
+            vendor: "TestVendor".into(),
+            display_name: "Test USB DAC".into(),
+            usb_vid_pid: Some("1234:5678".into()),
+            transport_type: crate::models::TransportType::Usb,
+            supported_sample_rates: vec![44_100, 48_000, 88_200, 96_000, 176_400, 192_000],
+            supported_bit_depths: vec![16, 24, 32],
+            dsd_capability: crate::models::DsdCapability::Native,
+            max_dsd_multiplier: Some(256),
+            reservation_status: crate::models::ReservationStatus::ReservedByAurahifi,
+            holding_process: None,
+            holding_pid: None,
+            is_isolated_internal: false,
+            supports_hardware_volume: false,
+            iec958_passthrough: false,
+            stream0_path: None,
+            dac_chipset: "ESS ES9039PRO".into(),
+        }
+    }
+
     #[test]
     fn signal_path_serializes_in_camel_case() {
-        let state = InnerState::new();
+        let mut state = InnerState::new();
+        let dev = sample_test_device();
+        state.active_device_id = Some(dev.alsa_id.clone());
+        state.devices = vec![dev];
+        state.active_error = None;
         let sp = state.build_signal_path();
         let json = serde_json::to_value(&sp).expect("serialize SignalPathState");
         assert_eq!(json["integrity"], "bit_perfect");
@@ -2234,7 +2262,7 @@ mod tests {
     #[test]
     fn build_stream_format_honors_dsd_dop_and_multichannel() {
         let mut state = InnerState::new();
-        let mut dev = state.devices[0].clone();
+        let mut dev = sample_test_device();
         dev.dsd_capability = DsdCapability::Native;
         dev.supported_sample_rates = vec![44_100, 48_000, 88_200, 176_400, 192_000];
 
