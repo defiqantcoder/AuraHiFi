@@ -197,12 +197,11 @@ async fn test_end_to_end_first_party_wasm_addons_execution() {
         .find(|p| p.join("metadata-enricher").exists())
         .expect("addons/dist directory with built first-party add-ons must exist");
 
-    // Load freshly built first-party add-ons in developer_mode=true for Wasm sandbox execution
-    // testing (CI builds .wasm from source without re-signing release manifests; Ed25519/SHA-256
-    // enforcement in production mode is tested separately in verifier & addon_sandbox_security).
+    // Load freshly built and signed first-party add-ons in production mode (developer_mode=false)
+    // to verify Ed25519 signature, SHA-256 integrity, and Wasm sandbox execution end-to-end.
     for id in ["metadata-enricher", "lyrics-art", "smart-playlists"] {
         manager
-            .load_addon_from_dir(&dist_dir.join(id), true)
+            .load_addon_from_dir(&dist_dir.join(id), false)
             .await
             .unwrap_or_else(|e| panic!("failed to load {id}: {e}"));
     }

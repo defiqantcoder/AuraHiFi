@@ -30,13 +30,23 @@ for entry in "${FIRST_PARTY_ADDONS[@]}"; do
   cp "$wasm_src" "$ADDONS_DIR/$addon_id/plugin.wasm"
   cp "$wasm_src" "$DIST_DIR/$addon_id/plugin.wasm"
   cp "$ADDONS_DIR/$addon_id/manifest.json" "$DIST_DIR/$addon_id/manifest.json"
+done
 
+echo "[AuraHiFi] Signing first-party add-on dist manifests..."
+cargo run --manifest-path "$ROOT_DIR/src-tauri/Cargo.toml" --bin sign_addons -- \
+  "$DIST_DIR/lyrics-art" \
+  "$DIST_DIR/metadata-enricher" \
+  "$DIST_DIR/smart-playlists"
+
+for entry in "${FIRST_PARTY_ADDONS[@]}"; do
+  addon_id="${entry##*:}"
   actual_sha="$(sha256sum "$DIST_DIR/$addon_id/plugin.wasm" | awk '{print $1}')"
   manifest_sha="$(python3 -c "import json; print(json.load(open('$DIST_DIR/$addon_id/manifest.json'))['sha256'])")"
   if [[ "$actual_sha" != "$manifest_sha" ]]; then
-    echo "WARN: $addon_id manifest.json sha256 ($manifest_sha) != built wasm sha256 ($actual_sha). Re-sign manifest before release." >&2
+    echo "ERROR: $addon_id manifest.json sha256 ($manifest_sha) != built wasm sha256 ($actual_sha)." >&2
+    exit 1
   else
-    echo "OK: $addon_id synced & SHA-256 verified ($actual_sha)"
+    echo "OK: $addon_id synced, signed & SHA-256 verified ($actual_sha)"
   fi
 done
 
