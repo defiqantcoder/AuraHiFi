@@ -68,17 +68,7 @@ jobs:
         run: npm run build
 
       - name: Build and bundle first-party signed Wasm add-ons
-        run: |
-          cargo build --release --target wasm32-unknown-unknown --manifest-path addons/Cargo.toml
-          mkdir -p src-tauri/addons/dist/metadata-enricher
-          mkdir -p src-tauri/addons/dist/lyrics-art
-          mkdir -p src-tauri/addons/dist/smart-playlists
-          cp addons/metadata-enricher/manifest.json src-tauri/addons/dist/metadata-enricher/
-          cp addons/lyrics-art/manifest.json src-tauri/addons/dist/lyrics-art/
-          cp addons/smart-playlists/manifest.json src-tauri/addons/dist/smart-playlists/
-          cp addons/metadata-enricher/plugin.wasm src-tauri/addons/dist/metadata-enricher/
-          cp addons/lyrics-art/plugin.wasm src-tauri/addons/dist/lyrics-art/
-          cp addons/smart-playlists/plugin.wasm src-tauri/addons/dist/smart-playlists/
+        run: ./scripts/build-addons.sh
 
       - name: Build Tauri .deb and AppImage
         uses: tauri-apps/tauri-action@6a45448f17a006facb105cc5257b3edbc353038a # v0.5.18

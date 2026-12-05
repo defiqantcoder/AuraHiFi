@@ -547,7 +547,7 @@ mod tests {
         let meta = build_mpris_metadata(&trk);
         assert_eq!(meta.title(), Some("So What"));
         assert_eq!(meta.album(), Some("Kind of Blue"));
-        assert_eq!(meta.art_url(), Some(art.as_str()));
+        assert_eq!(meta.art_url(), Some(art));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

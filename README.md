@@ -111,7 +111,7 @@ flowchart TD
 
     subgraph System["Linux Subsystem"]
         ALSA["Direct ALSA Exclusive (hw:CARD=...,DEV=0)"]
-        DBus["D-Bus org.freedesktop.ReserveDevice1"]
+        DBus["D-Bus ReserveDevice1 & MPRIS2"]
         Udev["udev Subsystem Monitoring"]
         Keyring["OS Secret Service (Keyring)"]
 
@@ -137,13 +137,14 @@ flowchart TD
 ### Bit-Perfect ALSA Hardware Transport
 - **Direct Hardware Exclusive Mode**: Delivers unadulterated PCM (up to 384 kHz / 32-bit) and native DSD (`DSD_U32_BE`) or DoP packaging straight to external DACs via dedicated hardware addresses (`hw:CARD=<ID>,DEV=0`).
 - **Cooperative PipeWire / PulseAudio Reservation**: Utilizes standard D-Bus `ReserveDevice1` negotiation so system notifications remain active on other devices while AuraHiFi operates exclusively on your primary audiophile DAC.
-- **Safe Hotplug Protection**: Real-time `udev` monitoring detects DAC disconnections instantly, immediately clearing buffers and pausing transport to prevent audio leakage to onboard speakers.
+- **Safe Hotplug Protection & DAC Switcher**: Real-time `udev` monitoring detects DAC disconnections instantly, immediately clearing buffers, pausing transport to prevent audio leakage to onboard speakers, and surfacing hardware alerts alongside an interactive DAC switcher drawer.
+- **MPRIS2 Desktop Media Controls**: Exposes `org.mpris.MediaPlayer2.AuraHiFi` on the user session D-Bus (`mpris-server`) for native GNOME Shell / desktop media key transport, seek, loop/shuffle, track metadata, and cover art integration.
 - **Signal Path Honesty Invariant**: Software volume is strictly locked at `0.0 dB` during bit-perfect playback. Any DSP, resampling, or volume adjustments immediately dismiss the BIT-PERFECT badge in the Signal Path Inspector.
 
 ### In-Process Spatial Audio & Headphone DSP
 - **Dolby TrueHD Atmos Decoding**: 7.1.4 spatial coordinate decoding and downmixing, with direct HDMI IEC 61937 / IEC 958 bitstream passthrough for external AV receivers.
 - **SOFA HRTF Binaural Rendering**: Realistic three-dimensional spatial staging for headphones using Head-Related Transfer Functions (defaulting to SADIE D1 impulse response measurements).
-- **10-Band Parametric Equalizer**: Biquad PEQ filter bank supporting AutoEQ headphone profiles and customizable pre-amp gain.
+- **10-Band Parametric Equalizer**: 64-bit float (`f64`) RBJ biquad PEQ filter bank supporting EqualizerAPO `ParametricEQ.txt` presets, AutoEQ target curves (including bundled Harman Over-Ear 2018), and customizable pre-amp gain.
 - **Bauer Crossfeed (bs2b)**: Natural analog speaker acoustic simulation on stereo headphones, eliminating listening fatigue from aggressively separated stereo mixes.
 - **Zero-Pop Atomic Mode Switching**: Seamless switching between bit-perfect direct transport and spatial DSP chains with a 50 ms cosine mute ramp.
 
@@ -160,7 +161,7 @@ flowchart TD
 
 ### Sandboxed WebAssembly Add-Ons
 - **Extism / Wasmtime Plugin Architecture**: Extends player functionality safely without granting native OS access.
-- **Cryptographic Verification**: Requires Ed25519 digital signatures and SHA-256 verification against trusted keys before loading any plugin.
+- **Cryptographic Verification & Permission Auditing**: Requires Ed25519 digital signatures and SHA-256 verification against trusted keys before loading any plugin, with an interactive permission audit modal for reviewing requested host capabilities.
 - **Bundled First-Party Add-Ons**:
   - *Metadata Enricher*: Automated MusicBrainz tag resolution and AcoustID fingerprint matching with token-bucket rate limiting.
   - *Lyrics & Artwork*: Synchronized time-stamped lyrics from LRCLIB and album artwork retrieval.
@@ -212,7 +213,7 @@ cargo deny check
 ```
 
 ### Bundled Runtime Resources
-- `src-tauri/resources/autoeq/harman2018.csv` — Harman Over-Ear 2018 target curve (`frequency,raw`).
-- `src-tauri/resources/sadie_d1.sofa` — SADIE II D1 Neutral 48 kHz SOFA HRTF descriptor.
-- `src-tauri/resources/libphonon.so` — Phonon spatial runtime library.
-- `src-tauri/addons/dist/` — Signed first-party Wasm add-ons (`lyrics-art`, `metadata-enricher`, `smart-playlists`).
+- `src-tauri/resources/autoeq/harman2018.csv` (~350 B) — Harman Over-Ear 2018 target curve (`frequency,raw`), embedded by `src-tauri/src/spatial/peq_biquad.rs`.
+- `src-tauri/resources/sadie_d1.sofa` (~882 B) — AuraHiFi JSON SOFA HRIR descriptor for SADIE II D1 Neutral 48 kHz (`SimpleFreeFieldHRIR`, `M=256`, `R=2`, `N=32`), embedded by `src-tauri/src/spatial/sofa_hrtf.rs` (`bundled_sadie_d1_profile()`). Full AES69-2015 NetCDF-4/HDF5 `.sofa` binaries (typically ~1–5 MB from SADIE II / SOFA repositories) can also be loaded from disk at runtime via `load_sofa_profile()`.
+- Spatial DSP (`sofa_hrtf`, `truehd_atmos`, `peq_biquad`, `bs2b_crossfeed`) runs natively in Rust under `src-tauri/src/spatial/` with no external `libphonon.so` runtime dependency.
+- `src-tauri/addons/dist/` — First-party Wasm add-ons (`lyrics-art`, `metadata-enricher`, `smart-playlists`) built into `src-tauri/addons/dist/` by `./scripts/build-addons.sh`.
