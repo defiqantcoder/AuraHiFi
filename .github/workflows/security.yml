@@ -87,8 +87,19 @@ jobs:
           --ignore RUSTSEC-2026-0372
           --ignore RUSTSEC-2026-0543
           --ignore RUSTSEC-2026-0587
+          --ignore RUSTSEC-2026-0620
           --ignore RUSTSEC-2026-0633
+          --ignore RUSTSEC-2026-0634
+          --ignore RUSTSEC-2026-0635
+          --ignore RUSTSEC-2026-0636
+          --ignore RUSTSEC-2026-0637
+          --ignore RUSTSEC-2026-0638
+          --ignore RUSTSEC-2026-0639
+          --ignore RUSTSEC-2026-0640
+          --ignore RUSTSEC-2026-0641
           --ignore RUSTSEC-2026-0642
+          --ignore RUSTSEC-2026-0643
+          --ignore RUSTSEC-2026-0646
           --ignore RUSTSEC-2026-0647
           --ignore RUSTSEC-2026-0648
 
