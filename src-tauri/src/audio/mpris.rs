@@ -68,9 +68,7 @@ pub fn compute_step_track_index(current_idx: usize, len: usize, forward: bool) -
 /// cover file (`cover.jpg`, `cover.png`, `folder.jpg`, `folder.png`) next to `track.path`.
 pub fn resolve_track_art_url(track: &TrackSummary) -> Option<String> {
     let theme = track.artwork_theme.trim();
-    if theme.starts_with("file://")
-        || theme.starts_with("http://")
-        || theme.starts_with("https://")
+    if theme.starts_with("file://") || theme.starts_with("http://") || theme.starts_with("https://")
     {
         return Some(theme.to_string());
     }
@@ -91,7 +89,13 @@ pub fn build_mpris_metadata(track: &TrackSummary) -> Metadata {
     let sanitized_id: String = track
         .id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let track_path = if sanitized_id.is_empty() {
         "/io/aurahifi/track/current".to_string()
@@ -130,12 +134,19 @@ fn step_track_in_state(
         .tracks
         .iter()
         .position(|t| t.id == guard.playback.current_track_id)
-        .or_else(|| if guard.tracks.is_empty() { None } else { Some(0) })
+        .or_else(|| {
+            if guard.tracks.is_empty() {
+                None
+            } else {
+                Some(0)
+            }
+        })
     else {
         return;
     };
 
-    let Some(target_idx) = compute_step_track_index(current_idx, guard.tracks.len(), forward) else {
+    let Some(target_idx) = compute_step_track_index(current_idx, guard.tracks.len(), forward)
+    else {
         return;
     };
 
@@ -157,7 +168,10 @@ fn step_track_in_state(
 
     if was_playing {
         if let Some(dev) = guard.active_device().cloned() {
-            let rate = if dev.supported_sample_rates.contains(&next_track.sample_rate_hz) {
+            let rate = if dev
+                .supported_sample_rates
+                .contains(&next_track.sample_rate_hz)
+            {
                 next_track.sample_rate_hz
             } else {
                 dev.supported_sample_rates
@@ -278,7 +292,12 @@ impl PlayerInterface for AuraMprisPlayer {
     async fn play_pause(&self) -> zbus::fdo::Result<()> {
         let mut guard = self.state.inner.write().await;
         if guard.active_error.is_some()
-            || self.state.audio_engine.control.unplug_halted.load(Ordering::Acquire)
+            || self
+                .state
+                .audio_engine
+                .control
+                .unplug_halted
+                .load(Ordering::Acquire)
         {
             guard.playback.status = PlaybackStatus::HaltedHardwareError;
             self.state.audio_engine.set_playing(false);
@@ -305,7 +324,12 @@ impl PlayerInterface for AuraMprisPlayer {
     async fn play(&self) -> zbus::fdo::Result<()> {
         let mut guard = self.state.inner.write().await;
         if guard.active_error.is_some()
-            || self.state.audio_engine.control.unplug_halted.load(Ordering::Acquire)
+            || self
+                .state
+                .audio_engine
+                .control
+                .unplug_halted
+                .load(Ordering::Acquire)
         {
             guard.playback.status = PlaybackStatus::HaltedHardwareError;
             self.state.audio_engine.set_playing(false);

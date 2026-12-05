@@ -22,9 +22,7 @@ use crate::state::{now_ms, synthesize_telemetry_frame, AppState, InnerState};
 use std::sync::Arc;
 
 fn ensure_simulation_allowed() -> Result<(), String> {
-    if cfg!(debug_assertions)
-        || std::env::var("AURAHIFI_ALLOW_SIMULATION").as_deref() == Ok("1")
-    {
+    if cfg!(debug_assertions) || std::env::var("AURAHIFI_ALLOW_SIMULATION").as_deref() == Ok("1") {
         Ok(())
     } else {
         Err("Hardware/network simulation commands are disabled in production builds.".into())

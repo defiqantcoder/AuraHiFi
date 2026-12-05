@@ -691,14 +691,19 @@ mod tests {
         assert!(parse_target_curve_csv("header_only", "frequency,raw\n").is_err());
         assert!(parse_target_curve_csv("single_row", "frequency,raw\n100.0,0.0\n").is_err());
         assert!(parse_target_curve_csv("bad_cols", "frequency,raw\n100.0\n200.0,0.0\n").is_err());
-        assert!(parse_target_curve_csv("bad_num", "frequency,raw\n100.0,abc\n200.0,0.0\n").is_err());
-        assert!(parse_target_curve_csv("nan_val", "frequency,raw\n100.0,NaN\n200.0,0.0\n").is_err());
-        assert!(parse_target_curve_csv("zero_freq", "frequency,raw\n0.0,0.0\n200.0,0.0\n").is_err());
-        assert!(parse_target_curve_csv(
-            "non_monotonic",
-            "frequency,raw\n1000.0,0.0\n500.0,1.0\n"
-        )
-        .is_err());
+        assert!(
+            parse_target_curve_csv("bad_num", "frequency,raw\n100.0,abc\n200.0,0.0\n").is_err()
+        );
+        assert!(
+            parse_target_curve_csv("nan_val", "frequency,raw\n100.0,NaN\n200.0,0.0\n").is_err()
+        );
+        assert!(
+            parse_target_curve_csv("zero_freq", "frequency,raw\n0.0,0.0\n200.0,0.0\n").is_err()
+        );
+        assert!(
+            parse_target_curve_csv("non_monotonic", "frequency,raw\n1000.0,0.0\n500.0,1.0\n")
+                .is_err()
+        );
     }
 
     #[test]
