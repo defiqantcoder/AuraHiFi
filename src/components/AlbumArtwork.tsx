@@ -1,8 +1,10 @@
+import { useEffect, useState } from 'react';
 import type { TrackSummary } from '../lib/audioBridge';
 
 interface AlbumArtworkProps {
   theme: TrackSummary['artworkTheme'];
   title: string;
+  coverArtUrl?: string;
   size?: 'sm' | 'md' | 'lg' | 'xl' | 'studio';
   className?: string;
 }
@@ -20,14 +22,37 @@ const SIZE_CLASSES: Record<NonNullable<AlbumArtworkProps['size']>, string> = {
  * (inspired by ECM Records, Blue Note, and studio master tape sleeves).
  * Guarantees crisp HiDPI rendering and zero broken external image requests.
  */
-export function AlbumArtwork({ theme, title, size = 'md', className = '' }: AlbumArtworkProps) {
+export function AlbumArtwork({
+  theme,
+  title,
+  coverArtUrl,
+  size = 'md',
+  className = '',
+}: AlbumArtworkProps) {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [coverArtUrl]);
+
+  const showRealImage = Boolean(coverArtUrl && !imgFailed);
+
   return (
     <div
       role="img"
       aria-label={`Album artwork for ${title}`}
       className={`relative shrink-0 overflow-hidden border border-[#2B3342] bg-[#14181F] select-none ${SIZE_CLASSES[size]} ${className}`}
     >
-      {theme === 'emerald-prism' && (
+      {showRealImage ? (
+        <img
+          src={coverArtUrl}
+          alt={title}
+          className="h-full w-full object-cover"
+          onError={() => setImgFailed(true)}
+        />
+      ) : (
+        <>
+          {theme === 'emerald-prism' && (
         <svg viewBox="0 0 160 160" className="h-full w-full" aria-hidden="true">
           <defs>
             <linearGradient id="ep-bg" x1="0" y1="0" x2="1" y2="1">
@@ -116,6 +141,8 @@ export function AlbumArtwork({ theme, title, size = 'md', className = '' }: Albu
           <line x1="80" y1="46" x2="80" y2="132" stroke="#F2F4F8" strokeWidth="2" strokeDasharray="8 6" />
           <line x1="16" y1="32" x2="144" y2="32" stroke="#9AA4B2" strokeWidth="1" opacity="0.4" />
         </svg>
+      )}
+        </>
       )}
     </div>
   );

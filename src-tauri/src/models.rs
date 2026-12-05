@@ -404,7 +404,25 @@ pub struct TrackSummary {
     pub replay_gain_track_db: f64,
     pub mbid_recording: String,
     pub artwork_theme: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_art_url: Option<String>,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub play_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_played_at: Option<u64>,
     pub waveform_peaks: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPlaylist {
+    pub id: String,
+    pub name: String,
+    pub track_ids: Vec<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -469,6 +487,24 @@ pub enum TransportCommand {
     ToggleMute,
     ToggleShuffle,
     CycleRepeat,
+    #[serde(rename_all = "camelCase")]
+    PlayNext {
+        track_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    AddToQueue {
+        track_ids: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    RemoveFromQueue {
+        index: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    ReorderQueue {
+        from_index: usize,
+        to_index: usize,
+    },
+    ClearQueue,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

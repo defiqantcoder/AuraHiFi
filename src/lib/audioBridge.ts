@@ -321,7 +321,19 @@ export interface TrackSummary {
   replayGainTrackDb: number;
   mbidRecording: string;
   artworkTheme: 'cobalt' | 'obsidian-gold' | 'emerald-prism' | 'crimson-vinyl' | 'amber-tape' | 'slate-mono';
+  coverArtUrl?: string;
+  isFavorite?: boolean;
+  playCount?: number;
+  lastPlayedAt?: number;
   waveformPeaks: number[];
+}
+
+export interface UserPlaylist {
+  id: string;
+  name: string;
+  trackIds: string[];
+  createdAtMs: number;
+  updatedAtMs: number;
 }
 
 export interface DacProbeReport {
@@ -440,11 +452,24 @@ export type TransportCommand =
   | { type: 'SetVolume'; volumeNormalized: number }
   | { type: 'ToggleMute' }
   | { type: 'ToggleShuffle' }
-  | { type: 'CycleRepeat' };
+  | { type: 'CycleRepeat' }
+  | { type: 'PlayNext'; trackId: string }
+  | { type: 'AddToQueue'; trackIds: string[] }
+  | { type: 'RemoveFromQueue'; index: number }
+  | { type: 'ReorderQueue'; fromIndex: number; toIndex: number }
+  | { type: 'ClearQueue' };
 
 // ============================================================================
 // 2. AudioBridge Interface (Implemented by MockAudioBridge & future TauriAudioBridge)
 // ============================================================================
+
+export interface EngineSettings {
+  ringBufferMb: number;
+  gaplessEnabled: boolean;
+  mpris2Enabled: boolean;
+  minimizeToTray: boolean;
+  preventSleep: boolean;
+}
 
 export interface AudioBridge {
   listAudioDevices(): Promise<AudioDeviceInfo[]>;
@@ -471,8 +496,21 @@ export interface AudioBridge {
   subscribeTelemetry(cb: (frame: TelemetryFrame) => void): () => void;
   subscribeHardwareEvents(cb: (event: HardwareEvent) => void): () => void;
 
-  // Onboarding, Native Folder Picker & Library Folder Management
+  // Onboarding, Native Folder/File Picker & Library Folder Management
   pickMusicFolder(): Promise<string[] | null>;
+  pickSofaFile(): Promise<string | null>;
+  getEngineSettings(): Promise<EngineSettings>;
+  saveEngineSettings(settings: EngineSettings): Promise<void>;
+
+  // User Playlists & Favorites
+  listPlaylists(): Promise<UserPlaylist[]>;
+  createPlaylist(name: string): Promise<UserPlaylist>;
+  renamePlaylist(id: string, name: string): Promise<void>;
+  deletePlaylist(id: string): Promise<void>;
+  addTracksToPlaylist(playlistId: string, trackIds: string[]): Promise<void>;
+  removeTrackFromPlaylist(playlistId: string, trackId: string): Promise<void>;
+  toggleTrackFavorite(trackId: string): Promise<boolean>;
+  recordTrackPlay(trackId: string): Promise<void>;
   getOnboardingStatus(): Promise<OnboardingStatus>;
   completeOnboarding(audioMode?: AudioMode): Promise<void>;
   listLibraryFolders(): Promise<LibraryFolder[]>;
@@ -496,6 +534,10 @@ export interface AudioBridge {
     trackId: string,
     options: MetadataEnrichRequest
   ): Promise<MetadataEnrichResult>;
+  applyApprovedTagDiff(
+    trackId: string,
+    approvedFields: Record<string, string>
+  ): Promise<TrackSummary>;
   generatePipeWireConfig(
     alsaId?: string,
     ringBufferMb?: number

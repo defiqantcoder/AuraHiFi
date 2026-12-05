@@ -6,7 +6,7 @@ use tauri::ipc::Channel;
 use tauri::State;
 use tokio::sync::oneshot;
 
-use crate::audio::alsa_output::{self, StreamFormat};
+use crate::audio::alsa_output::{self, AlsaOutputEngine, StreamFormat};
 use crate::audio::{dbus_reserve, pipewire_helper};
 use crate::models::{
     AddonCatalogItem, AddonPermissions, AudioDeviceInfo, AudioMode, CredentialCheckResult,
@@ -16,9 +16,9 @@ use crate::models::{
     PlaybackStatus, ReservationStatus, ScanJobId, ScanProgressEvent, SignalPathError,
     SignalPathErrorCode, SignalPathState, SimulateDacPlugInResult, SmartPlaylistQuery,
     SpatialConfig, SyncedLyricLine, TelemetryFrame, TooltipExplanation, TrackSummary,
-    TransportCommand, TransportType,
+    TransportCommand, TransportType, UserPlaylist,
 };
-use crate::state::{now_ms, synthesize_telemetry_frame, AppState, InnerState};
+use crate::state::{now_ms, AppState, InnerState};
 use std::sync::Arc;
 
 fn ensure_simulation_allowed() -> Result<(), String> {
@@ -167,26 +167,12 @@ pub async fn select_audio_device(
         if let Some(track) = guard.current_track().cloned() {
             let target_dev = guard.devices.iter().find(|d| d.alsa_id == alsa_id).cloned();
             if let Some(dev) = target_dev {
-                let target_rate = track.sample_rate_hz;
-                let rate = if dev.supported_sample_rates.contains(&target_rate) {
-                    target_rate
-                } else {
-                    dev.supported_sample_rates
-                        .first()
-                        .copied()
-                        .unwrap_or(48_000)
-                };
-                let format = StreamFormat::Pcm {
-                    sample_rate_hz: rate,
-                    bit_depth: track.bit_depth,
-                    channels: 2,
-                };
-                if let Err(err) = state.audio_engine.open_stream(
-                    &alsa_id,
-                    format,
+                if let Err(err) = open_stream_for_track(
+                    &state.audio_engine,
+                    &track,
+                    &dev,
                     exclusive,
-                    131072,
-                    Some(track.path),
+                    guard.playback.position_ms,
                 ) {
                     record_alsa_stream_error(&mut guard, &alsa_id, err);
                 } else {
@@ -289,6 +275,7 @@ pub async fn set_audio_mode(
         .spatial_dsp
         .switcher
         .request_mode_switch(mode, sample_rate_hz);
+    state.audio_engine.sync_dsp_mode(mode, sample_rate_hz);
 
     let (locked, _) = guard.compute_volume_lock();
     guard.playback.is_volume_locked = locked;
@@ -297,6 +284,10 @@ pub async fn set_audio_mode(
         guard.playback.volume_db = 0.0;
         guard.playback.volume_normalized = 1.0;
     }
+    state.audio_engine.set_software_volume(
+        guard.playback.volume_normalized as f32,
+        guard.playback.is_muted,
+    );
 
     let sp = guard.build_signal_path();
     guard.emit_hardware_event(HardwareEvent::ModeTransition {
@@ -334,6 +325,7 @@ pub async fn update_spatial_config(
         record_spatial_dsp_error(&mut guard, err);
         return Ok(guard.build_signal_path());
     }
+    state.audio_engine.sync_dsp_config(&cfg, sr, rg_db, tp_dbtp);
     if matches!(
         guard.active_error.as_ref().map(|e| e.code),
         Some(SignalPathErrorCode::SpatialDspError)
@@ -359,6 +351,109 @@ pub async fn update_spatial_config(
     Ok(sp)
 }
 
+fn build_stream_format_for_track(track: &TrackSummary, dev: &AudioDeviceInfo) -> StreamFormat {
+    let channels = track.channels.max(1);
+    if track.is_dsd {
+        let dsd_mult = track.dsd_rate_multiplier.unwrap_or(64);
+        let (fmt, _fell_back) = alsa_output::negotiate_dsd_transport(
+            dsd_mult,
+            channels,
+            dev.dsd_capability,
+            &dev.supported_sample_rates,
+        );
+        fmt
+    } else {
+        let target_rate = track.sample_rate_hz;
+        let rate = if dev.supported_sample_rates.contains(&target_rate) {
+            target_rate
+        } else {
+            dev.supported_sample_rates
+                .first()
+                .copied()
+                .unwrap_or(48_000)
+        };
+        StreamFormat::Pcm {
+            sample_rate_hz: rate,
+            bit_depth: track.bit_depth,
+            channels,
+        }
+    }
+}
+
+pub(crate) fn open_stream_for_track(
+    audio_engine: &AlsaOutputEngine,
+    track: &TrackSummary,
+    dev: &AudioDeviceInfo,
+    exclusive: bool,
+    start_pos_ms: u64,
+) -> Result<(), String> {
+    let format = build_stream_format_for_track(track, dev);
+    audio_engine.open_stream_with_segment(
+        &dev.alsa_id,
+        format,
+        exclusive,
+        131072,
+        Some(track.path.clone()),
+        track.cue_start_ms,
+        track.cue_end_ms,
+        start_pos_ms,
+    )
+}
+
+pub(crate) fn apply_track_to_playback_state(
+    guard: &mut InnerState,
+    audio_engine: &AlsaOutputEngine,
+    track: &TrackSummary,
+) {
+    guard.playback.current_track_id = track.id.clone();
+    guard.playback.duration_ms = track.duration_ms;
+    guard.playback.position_ms = 0;
+    guard.spatial_dsp.set_sample_rate(track.sample_rate_hz);
+    guard.spatial_dsp.clear_on_seek();
+    let cfg_clone = guard.spatial_config.clone();
+    if let Err(err) =
+        guard
+            .spatial_dsp
+            .apply_config(&cfg_clone, track.replay_gain_track_db, track.true_peak_dbtp)
+    {
+        record_spatial_dsp_error(guard, err);
+    }
+    audio_engine.sync_dsp_config(
+        &cfg_clone,
+        track.sample_rate_hz,
+        track.replay_gain_track_db,
+        track.true_peak_dbtp,
+    );
+    audio_engine.clear_dsp_on_seek();
+    let (locked, _) = guard.compute_volume_lock();
+    guard.playback.is_volume_locked = locked;
+    audio_engine.set_volume_locked(locked);
+    if locked {
+        guard.playback.volume_db = 0.0;
+        guard.playback.volume_normalized = 1.0;
+    }
+    audio_engine.set_software_volume(
+        guard.playback.volume_normalized as f32,
+        guard.playback.is_muted,
+    );
+}
+
+fn persist_playback_session(
+    guard: &InnerState,
+    db_arc: &Arc<std::sync::Mutex<Option<crate::library::LibraryDb>>>,
+) {
+    let db_opt = db_arc.lock().unwrap().clone();
+    if let Some(ref db) = db_opt {
+        let session = serde_json::json!({
+            "currentTrackId": guard.playback.current_track_id,
+            "queueTrackIds": guard.playback.queue_track_ids,
+            "shuffle": guard.playback.shuffle,
+            "repeatMode": guard.playback.repeat_mode,
+        });
+        let _ = db.set_app_state("playback_session", &session.to_string());
+    }
+}
+
 #[tauri::command]
 pub async fn transport_command(
     state: State<'_, AppState>,
@@ -369,164 +464,96 @@ pub async fn transport_command(
         TransportCommand::Play { track_id } => {
             if let Some(id) = track_id {
                 if let Some(track) = guard.tracks.iter().find(|t| t.id == id).cloned() {
-                    guard.playback.current_track_id = track.id;
-                    guard.playback.duration_ms = track.duration_ms;
-                    guard.playback.position_ms = 0;
-                    guard.spatial_dsp.set_sample_rate(track.sample_rate_hz);
-                    let cfg_clone = guard.spatial_config.clone();
-                    if let Err(err) = guard.spatial_dsp.apply_config(
-                        &cfg_clone,
-                        track.replay_gain_track_db,
-                        track.true_peak_dbtp,
-                    ) {
-                        record_spatial_dsp_error(&mut guard, err);
-                    }
-                    let (locked, _) = guard.compute_volume_lock();
-                    guard.playback.is_volume_locked = locked;
-                    state.audio_engine.set_volume_locked(locked);
-                    if locked {
-                        guard.playback.volume_db = 0.0;
-                        guard.playback.volume_normalized = 1.0;
-                    }
+                    apply_track_to_playback_state(&mut guard, &state.audio_engine, &track);
                 }
             }
             guard.playback.status = PlaybackStatus::Playing;
             state.audio_engine.set_playing(true);
 
-            // Open stream to active DAC device if configured
             let current_trk = guard.current_track().cloned();
             let current_dev = guard.active_device().cloned();
             if let (Some(track), Some(dev)) = (current_trk, current_dev) {
-                let target_rate = track.sample_rate_hz;
-                let rate = if dev.supported_sample_rates.contains(&target_rate) {
-                    target_rate
-                } else {
-                    dev.supported_sample_rates
-                        .first()
-                        .copied()
-                        .unwrap_or(48_000)
-                };
-                let format = StreamFormat::Pcm {
-                    sample_rate_hz: rate,
-                    bit_depth: track.bit_depth,
-                    channels: 2,
-                };
-                if let Err(err) = state.audio_engine.open_stream(
-                    &dev.alsa_id,
-                    format,
+                let start_pos = guard.playback.position_ms;
+                if let Err(err) = open_stream_for_track(
+                    &state.audio_engine,
+                    &track,
+                    &dev,
                     guard.exclusive_mode,
-                    131072,
-                    Some(track.path),
+                    start_pos,
                 ) {
                     record_alsa_stream_error(&mut guard, &dev.alsa_id, err.clone());
                     return Err(err);
                 }
+                let db_opt = state.db.lock().unwrap().clone();
+                if let Some(ref db) = db_opt {
+                    let _ = db.record_track_play(&track.id);
+                }
+                if let Some(t) = guard.tracks.iter_mut().find(|t| t.id == track.id) {
+                    t.play_count = t.play_count.saturating_add(1);
+                    t.last_played_at = Some(now_ms());
+                }
             }
+            persist_playback_session(&guard, &state.db);
         }
         TransportCommand::Pause => {
             guard.playback.status = PlaybackStatus::Paused;
             state.audio_engine.set_playing(false);
         }
         TransportCommand::Seek { position_ms } => {
-            guard.playback.position_ms = position_ms.min(guard.playback.duration_ms);
+            let clamped = position_ms.min(guard.playback.duration_ms);
+            guard.playback.position_ms = clamped;
             guard.spatial_dsp.clear_on_seek();
+            state.audio_engine.clear_dsp_on_seek();
+            let cue_start = guard
+                .current_track()
+                .and_then(|t| t.cue_start_ms)
+                .unwrap_or(0);
+            state.audio_engine.seek(cue_start.saturating_add(clamped));
         }
         TransportCommand::Next => {
-            if !guard.tracks.is_empty() {
-                let was_playing = guard.playback.status == PlaybackStatus::Playing;
-                let idx = guard
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == guard.playback.current_track_id)
-                    .unwrap_or(0);
-                let next_idx = (idx + 1) % guard.tracks.len();
-                let next_track = guard.tracks[next_idx].clone();
-                guard.playback.current_track_id = next_track.id;
-                guard.playback.duration_ms = next_track.duration_ms;
-                guard.playback.position_ms = 0;
-                guard.spatial_dsp.set_sample_rate(next_track.sample_rate_hz);
-                guard.spatial_dsp.clear_on_seek();
-                let (locked, _) = guard.compute_volume_lock();
-                guard.playback.is_volume_locked = locked;
-                state.audio_engine.set_volume_locked(locked);
+            if let Some(next_id) = guard.resolve_next_track_id(true, true) {
+                if let Some(next_track) = guard.tracks.iter().find(|t| t.id == next_id).cloned() {
+                    let was_playing = guard.playback.status == PlaybackStatus::Playing;
+                    apply_track_to_playback_state(&mut guard, &state.audio_engine, &next_track);
 
-                if was_playing {
-                    if let Some(dev) = guard.active_device().cloned() {
-                        let target_rate = next_track.sample_rate_hz;
-                        let rate = if dev.supported_sample_rates.contains(&target_rate) {
-                            target_rate
-                        } else {
-                            dev.supported_sample_rates
-                                .first()
-                                .copied()
-                                .unwrap_or(48_000)
-                        };
-                        let format = StreamFormat::Pcm {
-                            sample_rate_hz: rate,
-                            bit_depth: next_track.bit_depth,
-                            channels: 2,
-                        };
-                        if let Err(err) = state.audio_engine.open_stream(
-                            &dev.alsa_id,
-                            format,
-                            guard.exclusive_mode,
-                            131072,
-                            Some(next_track.path),
-                        ) {
-                            record_alsa_stream_error(&mut guard, &dev.alsa_id, err.clone());
-                            return Err(err);
+                    if was_playing {
+                        if let Some(dev) = guard.active_device().cloned() {
+                            if let Err(err) = open_stream_for_track(
+                                &state.audio_engine,
+                                &next_track,
+                                &dev,
+                                guard.exclusive_mode,
+                                0,
+                            ) {
+                                record_alsa_stream_error(&mut guard, &dev.alsa_id, err.clone());
+                                return Err(err);
+                            }
+                            state.audio_engine.set_playing(true);
                         }
-                        state.audio_engine.set_playing(true);
                     }
                 }
             }
         }
         TransportCommand::Prev => {
-            if !guard.tracks.is_empty() {
-                let was_playing = guard.playback.status == PlaybackStatus::Playing;
-                let idx = guard
-                    .tracks
-                    .iter()
-                    .position(|t| t.id == guard.playback.current_track_id)
-                    .unwrap_or(0);
-                let prev_idx = (idx + guard.tracks.len() - 1) % guard.tracks.len();
-                let prev_track = guard.tracks[prev_idx].clone();
-                guard.playback.current_track_id = prev_track.id;
-                guard.playback.duration_ms = prev_track.duration_ms;
-                guard.playback.position_ms = 0;
-                guard.spatial_dsp.set_sample_rate(prev_track.sample_rate_hz);
-                guard.spatial_dsp.clear_on_seek();
-                let (locked, _) = guard.compute_volume_lock();
-                guard.playback.is_volume_locked = locked;
-                state.audio_engine.set_volume_locked(locked);
+            if let Some(prev_id) = guard.resolve_prev_track_id() {
+                if let Some(prev_track) = guard.tracks.iter().find(|t| t.id == prev_id).cloned() {
+                    let was_playing = guard.playback.status == PlaybackStatus::Playing;
+                    apply_track_to_playback_state(&mut guard, &state.audio_engine, &prev_track);
 
-                if was_playing {
-                    if let Some(dev) = guard.active_device().cloned() {
-                        let target_rate = prev_track.sample_rate_hz;
-                        let rate = if dev.supported_sample_rates.contains(&target_rate) {
-                            target_rate
-                        } else {
-                            dev.supported_sample_rates
-                                .first()
-                                .copied()
-                                .unwrap_or(48_000)
-                        };
-                        let format = StreamFormat::Pcm {
-                            sample_rate_hz: rate,
-                            bit_depth: prev_track.bit_depth,
-                            channels: 2,
-                        };
-                        if let Err(err) = state.audio_engine.open_stream(
-                            &dev.alsa_id,
-                            format,
-                            guard.exclusive_mode,
-                            131072,
-                            Some(prev_track.path),
-                        ) {
-                            record_alsa_stream_error(&mut guard, &dev.alsa_id, err.clone());
-                            return Err(err);
+                    if was_playing {
+                        if let Some(dev) = guard.active_device().cloned() {
+                            if let Err(err) = open_stream_for_track(
+                                &state.audio_engine,
+                                &prev_track,
+                                &dev,
+                                guard.exclusive_mode,
+                                0,
+                            ) {
+                                record_alsa_stream_error(&mut guard, &dev.alsa_id, err.clone());
+                                return Err(err);
+                            }
+                            state.audio_engine.set_playing(true);
                         }
-                        state.audio_engine.set_playing(true);
                     }
                 }
             }
@@ -540,15 +567,24 @@ pub async fn transport_command(
                 } else {
                     20.0 * clamped.log10()
                 };
+                state.audio_engine.set_software_volume(
+                    guard.playback.volume_normalized as f32,
+                    guard.playback.is_muted,
+                );
             }
         }
         TransportCommand::ToggleMute => {
             if !guard.playback.is_volume_locked {
                 guard.playback.is_muted = !guard.playback.is_muted;
+                state.audio_engine.set_software_volume(
+                    guard.playback.volume_normalized as f32,
+                    guard.playback.is_muted,
+                );
             }
         }
         TransportCommand::ToggleShuffle => {
             guard.playback.shuffle = !guard.playback.shuffle;
+            persist_playback_session(&guard, &state.db);
         }
         TransportCommand::CycleRepeat => {
             guard.playback.repeat_mode = match guard.playback.repeat_mode.as_str() {
@@ -556,6 +592,57 @@ pub async fn transport_command(
                 "all" => "one".into(),
                 _ => "off".into(),
             };
+            persist_playback_session(&guard, &state.db);
+        }
+        TransportCommand::PlayNext { track_id } => {
+            if guard.tracks.iter().any(|t| t.id == track_id) {
+                let cur_idx = guard
+                    .playback
+                    .queue_track_ids
+                    .iter()
+                    .position(|id| id == &guard.playback.current_track_id);
+                let insert_pos = cur_idx.map(|i| i + 1).unwrap_or(0);
+                let q_len = guard.playback.queue_track_ids.len();
+                guard
+                    .playback
+                    .queue_track_ids
+                    .insert(insert_pos.min(q_len), track_id);
+                persist_playback_session(&guard, &state.db);
+            }
+        }
+        TransportCommand::AddToQueue { track_ids } => {
+            for tid in track_ids {
+                if guard.tracks.iter().any(|t| t.id == tid) {
+                    guard.playback.queue_track_ids.push(tid);
+                }
+            }
+            persist_playback_session(&guard, &state.db);
+        }
+        TransportCommand::RemoveFromQueue { index } => {
+            if index < guard.playback.queue_track_ids.len() {
+                guard.playback.queue_track_ids.remove(index);
+                persist_playback_session(&guard, &state.db);
+            }
+        }
+        TransportCommand::ReorderQueue {
+            from_index,
+            to_index,
+        } => {
+            let len = guard.playback.queue_track_ids.len();
+            if from_index < len && to_index < len && from_index != to_index {
+                let item = guard.playback.queue_track_ids.remove(from_index);
+                guard.playback.queue_track_ids.insert(to_index, item);
+                persist_playback_session(&guard, &state.db);
+            }
+        }
+        TransportCommand::ClearQueue => {
+            let cur_id = guard.playback.current_track_id.clone();
+            if cur_id.is_empty() {
+                guard.playback.queue_track_ids.clear();
+            } else {
+                guard.playback.queue_track_ids = vec![cur_id];
+            }
+            persist_playback_session(&guard, &state.db);
         }
     }
     Ok(guard.playback.clone())
@@ -652,12 +739,32 @@ pub async fn add_library_folder(
         }
     };
 
+    if watch {
+        use notify::{RecursiveMode, Watcher};
+        if let Ok(mut w_guard) = state.library_watcher.lock() {
+            if let Some(ref mut w) = *w_guard {
+                let p = std::path::Path::new(&path);
+                if p.exists() {
+                    let _ = w.watch(p, RecursiveMode::Recursive);
+                }
+            }
+        }
+    }
+
     let state_clone = state.inner.clone();
     let db_clone = state.db.clone();
+    let art_dir = state.art_cache_dir.lock().unwrap().clone();
     let path_clone = path.clone();
     let folder_id = folder.id.clone();
     tauri::async_runtime::spawn(async move {
-        run_scan_folder(state_clone, db_clone, &path_clone, &folder_id).await;
+        run_scan_folder(
+            state_clone,
+            db_clone,
+            art_dir.as_deref(),
+            &path_clone,
+            &folder_id,
+        )
+        .await;
     });
 
     Ok(folder)
@@ -665,6 +772,22 @@ pub async fn add_library_folder(
 
 #[tauri::command]
 pub async fn remove_library_folder(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let removed_path = {
+        let guard = state.inner.read().await;
+        guard
+            .library_folders
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| f.path.clone())
+    };
+    if let Some(ref p_str) = removed_path {
+        use notify::Watcher;
+        if let Ok(mut w_guard) = state.library_watcher.lock() {
+            if let Some(ref mut w) = *w_guard {
+                let _ = w.unwatch(std::path::Path::new(p_str));
+            }
+        }
+    }
     let db_opt = state.db.lock().unwrap().clone();
     if let Some(ref db) = db_opt {
         db.remove_library_folder(&id).map_err(|e| e.to_string())?;
@@ -691,8 +814,27 @@ pub async fn set_library_folder_watch(
             .map_err(|e| e.to_string())?;
     }
     let mut guard = state.inner.write().await;
+    let mut folder_path_opt = None;
     if let Some(f) = guard.library_folders.iter_mut().find(|f| f.id == id) {
         f.watch_enabled = auto_watch;
+        folder_path_opt = Some(f.path.clone());
+    }
+    drop(guard);
+
+    if let Some(ref p_str) = folder_path_opt {
+        use notify::{RecursiveMode, Watcher};
+        if let Ok(mut w_guard) = state.library_watcher.lock() {
+            if let Some(ref mut w) = *w_guard {
+                let p = std::path::Path::new(p_str);
+                if auto_watch {
+                    if p.exists() {
+                        let _ = w.watch(p, RecursiveMode::Recursive);
+                    }
+                } else {
+                    let _ = w.unwatch(p);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -720,6 +862,7 @@ pub async fn unsubscribe_scan_progress(
 async fn run_scan_folder(
     state: Arc<tokio::sync::RwLock<InnerState>>,
     db_arc: Arc<std::sync::Mutex<Option<crate::library::LibraryDb>>>,
+    art_cache_dir: Option<&std::path::Path>,
     folder_path: &str,
     folder_id: &str,
 ) {
@@ -729,15 +872,21 @@ async fn run_scan_folder(
     let (tracks, stats) = {
         let state_for_prog = state.clone();
         let job_id_for_prog = job_id.clone();
-        crate::library::scanner::scan_folder(path, folder_id, &job_id_for_prog, move |event| {
-            let state_prog = state_for_prog.clone();
-            tauri::async_runtime::spawn(async move {
-                let mut guard = state_prog.write().await;
-                guard
-                    .scan_channels
-                    .retain(|_, ch| ch.send(event.clone()).is_ok());
-            });
-        })
+        crate::library::scanner::scan_folder(
+            path,
+            folder_id,
+            &job_id_for_prog,
+            art_cache_dir,
+            move |event| {
+                let state_prog = state_for_prog.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut guard = state_prog.write().await;
+                    guard
+                        .scan_channels
+                        .retain(|_, ch| ch.send(event.clone()).is_ok());
+                });
+            },
+        )
     };
 
     let db_opt = db_arc.lock().unwrap().clone();
@@ -767,12 +916,20 @@ pub async fn scan_library(
     let job_id = format!("scan-{}", now_ms());
     let state_clone = state.inner.clone();
     let db_clone = state.db.clone();
+    let art_dir = state.art_cache_dir.lock().unwrap().clone();
     let paths_clone = paths.clone();
 
     tauri::async_runtime::spawn(async move {
         for path in &paths_clone {
             let folder_id = format!("folder-{}", crate::state::hash_path(path));
-            run_scan_folder(state_clone.clone(), db_clone.clone(), path, &folder_id).await;
+            run_scan_folder(
+                state_clone.clone(),
+                db_clone.clone(),
+                art_dir.as_deref(),
+                path,
+                &folder_id,
+            )
+            .await;
         }
     });
 
@@ -878,7 +1035,51 @@ pub async fn run_addon_action(
         .run_action(&addon_id, &action, &payload_json)
         .await
     {
-        Ok(res) => Ok(res),
+        Ok(res) => {
+            if addon_id == "lyrics-art" && action == "fetch_art" {
+                if let Ok(art_json) = serde_json::from_str::<serde_json::Value>(&res) {
+                    let status = art_json
+                        .get("status")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    let art_url = art_json.get("url").and_then(|u| u.as_str()).unwrap_or("");
+                    if status == "found"
+                        && (art_url.starts_with("https://") || art_url.starts_with("http://"))
+                    {
+                        let req_json: serde_json::Value =
+                            serde_json::from_str(&payload_json).unwrap_or_default();
+                        let track_id = req_json
+                            .get("trackId")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        let album = req_json
+                            .get("album")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+
+                        let db_opt = state.db.lock().unwrap().clone();
+                        if let Some(ref db_instance) = db_opt {
+                            let _ = db_instance.update_track_cover_art(
+                                track_id.as_deref(),
+                                album.as_deref(),
+                                art_url,
+                            );
+                        }
+
+                        let mut guard = state.inner.write().await;
+                        for trk in &mut guard.tracks {
+                            let matches_id = track_id.as_deref().is_some_and(|tid| trk.id == tid);
+                            let matches_album =
+                                album.as_deref().is_some_and(|alb| trk.album == alb);
+                            if matches_id || matches_album {
+                                trk.cover_art_url = Some(art_url.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(res)
+        }
         Err(_) => {
             // Safe fallback
             let result = serde_json::json!({
@@ -969,6 +1170,27 @@ pub async fn list_tracks(state: State<'_, AppState>) -> Result<Vec<TrackSummary>
     Ok(guard.tracks.clone())
 }
 
+fn parse_lrc_timecode(tc: &str) -> Option<u64> {
+    let mut parts = tc.split(':');
+    let mins = parts.next()?.parse::<u64>().ok()?;
+    let secs_part = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut secs_split = secs_part.split('.');
+    let secs = secs_split.next()?.parse::<u64>().ok()?;
+    let millis = if let Some(frac) = secs_split.next() {
+        let mut m_str: String = frac.chars().take(3).collect();
+        while m_str.chars().count() < 3 {
+            m_str.push('0');
+        }
+        m_str.parse::<u64>().unwrap_or(0)
+    } else {
+        0
+    };
+    Some(mins * 60_000 + secs * 1000 + millis)
+}
+
 #[tauri::command]
 pub async fn get_lyrics(
     state: State<'_, AppState>,
@@ -990,13 +1212,20 @@ pub async fn get_lyrics(
                 if let Some(lrc) = cached.synced_lrc {
                     for line in lrc.lines() {
                         let trimmed = line.trim();
-                        if trimmed.starts_with('[') && trimmed.contains(']') {
-                            lines.push(SyncedLyricLine {
-                                time_ms: 0,
-                                text: trimmed.to_string(),
-                            });
+                        if let Some(rest) = trimmed.strip_prefix('[') {
+                            if let Some(close_idx) = rest.find(']') {
+                                let tc = &rest[..close_idx];
+                                let text = rest[close_idx + 1..].trim();
+                                if let Some(time_ms) = parse_lrc_timecode(tc) {
+                                    lines.push(SyncedLyricLine {
+                                        time_ms,
+                                        text: text.to_string(),
+                                    });
+                                }
+                            }
                         }
                     }
+                    lines.sort_by_key(|l| l.time_ms);
                 }
                 if lines.is_empty() {
                     lines.push(SyncedLyricLine {
@@ -1111,21 +1340,81 @@ pub async fn subscribe_telemetry(
     }
 
     let inner = state.inner.clone();
+    let audio_engine = state.audio_engine.clone();
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(16));
-        let mut tick: u64 = 0;
         loop {
             tokio::select! {
                 _ = &mut cancel_rx => break,
                 _ = interval.tick() => {
-                    tick = tick.wrapping_add(1);
                     let (playing, pos_ms, sample_rate_hz, bit_depth) = {
                         let mut guard = inner.write().await;
-                        let playing = guard.playback.status == PlaybackStatus::Playing;
+                        let mut playing = guard.playback.status == PlaybackStatus::Playing;
+                        let stream_eof = audio_engine
+                            .control
+                            .stream_eof
+                            .swap(false, std::sync::atomic::Ordering::AcqRel);
+
+                        let frames = audio_engine
+                            .control
+                            .frames_written
+                            .load(std::sync::atomic::Ordering::Acquire);
+                        let active_sr = audio_engine
+                            .control
+                            .active_sample_rate
+                            .load(std::sync::atomic::Ordering::Acquire);
+
                         if playing {
-                            guard.playback.position_ms =
-                                (guard.playback.position_ms + 16).min(guard.playback.duration_ms);
+                            if frames > 0 && active_sr > 0 {
+                                guard.playback.position_ms = ((frames.saturating_mul(1000))
+                                    / (active_sr as u64))
+                                    .min(guard.playback.duration_ms);
+                            } else {
+                                guard.playback.position_ms =
+                                    (guard.playback.position_ms + 16).min(guard.playback.duration_ms);
+                            }
+
+                            let reached_end = stream_eof
+                                || (guard.playback.duration_ms > 0
+                                    && guard.playback.position_ms >= guard.playback.duration_ms);
+                            if reached_end {
+                                if let Some(next_id) = guard.resolve_next_track_id(false, false) {
+                                    if let Some(next_track) =
+                                        guard.tracks.iter().find(|t| t.id == next_id).cloned()
+                                    {
+                                        apply_track_to_playback_state(
+                                            &mut guard,
+                                            &audio_engine,
+                                            &next_track,
+                                        );
+                                        if let Some(dev) = guard.active_device().cloned() {
+                                            if let Err(err) = open_stream_for_track(
+                                                &audio_engine,
+                                                &next_track,
+                                                &dev,
+                                                guard.exclusive_mode,
+                                                0,
+                                            ) {
+                                                record_alsa_stream_error(
+                                                    &mut guard,
+                                                    &dev.alsa_id,
+                                                    err,
+                                                );
+                                                guard.playback.status = PlaybackStatus::Paused;
+                                                playing = false;
+                                            } else {
+                                                audio_engine.set_playing(true);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    guard.playback.status = PlaybackStatus::Paused;
+                                    audio_engine.set_playing(false);
+                                    playing = false;
+                                }
+                            }
                         }
+
                         let (sr, bd) = guard
                             .current_track()
                             .map(|t| (t.sample_rate_hz, t.bit_depth))
@@ -1133,7 +1422,12 @@ pub async fn subscribe_telemetry(
                         (playing, guard.playback.position_ms, sr, bd)
                     };
 
-                    let frame = synthesize_telemetry_frame(tick, pos_ms, sample_rate_hz, bit_depth, playing);
+                    let frame = audio_engine.read_live_telemetry(
+                        sample_rate_hz,
+                        bit_depth,
+                        pos_ms,
+                        playing,
+                    );
                     if on_frame.send(frame).is_err() {
                         break;
                     }
@@ -1683,6 +1977,158 @@ pub async fn enrich_track_metadata(
     })
 }
 
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSettings {
+    pub ring_buffer_mb: u32,
+    pub gapless_enabled: bool,
+    pub mpris2_enabled: bool,
+    pub minimize_to_tray: bool,
+    pub prevent_sleep: bool,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            ring_buffer_mb: 128,
+            gapless_enabled: true,
+            mpris2_enabled: true,
+            minimize_to_tray: true,
+            prevent_sleep: true,
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_engine_settings(state: State<'_, AppState>) -> Result<EngineSettings, String> {
+    let db_opt = state.db.lock().unwrap().clone();
+    if let Some(ref db) = db_opt {
+        if let Ok(Some(raw)) = db.get_app_state("engine_settings") {
+            if let Ok(parsed) = serde_json::from_str::<EngineSettings>(&raw) {
+                return Ok(parsed);
+            }
+        }
+    }
+    Ok(EngineSettings::default())
+}
+
+#[tauri::command]
+pub async fn save_engine_settings(
+    state: State<'_, AppState>,
+    settings: EngineSettings,
+) -> Result<(), String> {
+    let db_opt = state.db.lock().unwrap().clone();
+    if let Some(ref db) = db_opt {
+        let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
+        db.set_app_state("engine_settings", &json)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_playlists(state: State<'_, AppState>) -> Result<Vec<UserPlaylist>, String> {
+    let db_opt = state.db.lock().unwrap().clone();
+    if let Some(ref db) = db_opt {
+        db.list_playlists().map_err(|e| e.to_string())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn create_playlist(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<UserPlaylist, String> {
+    let db_opt = state.db.lock().unwrap().clone();
+    let db = db_opt.ok_or_else(|| "Library database not initialized".to_string())?;
+    db.create_playlist(name.trim()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn rename_playlist(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<(), String> {
+    let db_opt = state.db.lock().unwrap().clone();
+    let db = db_opt.ok_or_else(|| "Library database not initialized".to_string())?;
+    db.rename_playlist(&id, name.trim())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_playlist(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let db_opt = state.db.lock().unwrap().clone();
+    let db = db_opt.ok_or_else(|| "Library database not initialized".to_string())?;
+    db.delete_playlist(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn add_tracks_to_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    track_ids: Vec<String>,
+) -> Result<(), String> {
+    let db_opt = state.db.lock().unwrap().clone();
+    let db = db_opt.ok_or_else(|| "Library database not initialized".to_string())?;
+    db.add_tracks_to_playlist(&playlist_id, &track_ids)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn remove_track_from_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    track_id: String,
+) -> Result<(), String> {
+    let db_opt = state.db.lock().unwrap().clone();
+    let db = db_opt.ok_or_else(|| "Library database not initialized".to_string())?;
+    db.remove_track_from_playlist(&playlist_id, &track_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn toggle_track_favorite(
+    state: State<'_, AppState>,
+    track_id: String,
+) -> Result<bool, String> {
+    let db_opt = state.db.lock().unwrap().clone();
+    let next_fav = if let Some(ref db) = db_opt {
+        db.toggle_track_favorite(&track_id)
+            .map_err(|e| e.to_string())?
+    } else {
+        let guard = state.inner.read().await;
+        !guard
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .map(|t| t.is_favorite)
+            .unwrap_or(false)
+    };
+
+    let mut guard = state.inner.write().await;
+    if let Some(t) = guard.tracks.iter_mut().find(|t| t.id == track_id) {
+        t.is_favorite = next_fav;
+    }
+    Ok(next_fav)
+}
+
+#[tauri::command]
+pub async fn record_track_play(state: State<'_, AppState>, track_id: String) -> Result<(), String> {
+    let db_opt = state.db.lock().unwrap().clone();
+    if let Some(ref db) = db_opt {
+        db.record_track_play(&track_id).map_err(|e| e.to_string())?;
+    }
+    let mut guard = state.inner.write().await;
+    if let Some(t) = guard.tracks.iter_mut().find(|t| t.id == track_id) {
+        t.play_count = t.play_count.saturating_add(1);
+        t.last_played_at = Some(now_ms());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn apply_approved_tag_diff(
     state: State<'_, AppState>,
@@ -1775,5 +2221,105 @@ mod tests {
         let status = state.gemini_key_status();
         assert!(status.configured);
         assert_eq!(status.masked_key.as_deref(), Some("AIza••••7890"));
+    }
+
+    #[test]
+    fn parse_lrc_timecode_parses_mm_ss_xx_safely() {
+        assert_eq!(parse_lrc_timecode("01:23.45"), Some(83_450));
+        assert_eq!(parse_lrc_timecode("00:05.7"), Some(5_700));
+        assert_eq!(parse_lrc_timecode("02:10"), Some(130_000));
+        assert_eq!(parse_lrc_timecode("bad"), None);
+    }
+
+    #[test]
+    fn build_stream_format_honors_dsd_dop_and_multichannel() {
+        let mut state = InnerState::new();
+        let mut dev = state.devices[0].clone();
+        dev.dsd_capability = DsdCapability::Native;
+        dev.supported_sample_rates = vec![44_100, 48_000, 88_200, 176_400, 192_000];
+
+        let mut trk = TrackSummary {
+            id: "trk-test".into(),
+            path: "/tmp/test.dsf".into(),
+            cue_parent_path: None,
+            cue_start_ms: None,
+            cue_end_ms: None,
+            cue_index: None,
+            title: "Test".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            album_artist: "Artist".into(),
+            genre: "Jazz".into(),
+            year: 2024,
+            duration_ms: 180_000,
+            codec: "DSF".into(),
+            sample_rate_hz: 5_644_800,
+            bit_depth: 1,
+            channels: 2,
+            channel_layout: "2.0".into(),
+            is_dsd: true,
+            dsd_rate_multiplier: Some(128),
+            is_atmos: false,
+            bpm: 120,
+            musical_key: "C".into(),
+            dynamic_range_dr: 14,
+            integrated_lufs: -16.0,
+            true_peak_dbtp: -1.0,
+            replay_gain_track_db: -2.0,
+            mbid_recording: String::new(),
+            artwork_theme: "cobalt".into(),
+            cover_art_url: None,
+            is_favorite: false,
+            play_count: 0,
+            last_played_at: None,
+            waveform_peaks: vec![],
+        };
+        assert_eq!(
+            build_stream_format_for_track(&trk, &dev),
+            StreamFormat::NativeDsdU32Be {
+                dsd_multiplier: 128,
+                channels: 2,
+            }
+        );
+
+        dev.dsd_capability = DsdCapability::Dop;
+        trk.dsd_rate_multiplier = Some(64);
+        assert_eq!(
+            build_stream_format_for_track(&trk, &dev),
+            StreamFormat::DsdOverPcm {
+                pcm_container_rate_hz: 176_400,
+                dsd_multiplier: 64,
+                channels: 2,
+            }
+        );
+
+        // Multi-channel Atmos PCM preserves channel count
+        trk.is_dsd = false;
+        trk.channels = 8;
+        trk.sample_rate_hz = 48_000;
+        trk.bit_depth = 24;
+        assert_eq!(
+            build_stream_format_for_track(&trk, &dev),
+            StreamFormat::Pcm {
+                sample_rate_hz: 48_000,
+                bit_depth: 24,
+                channels: 8,
+            }
+        );
+
+        // Queue & repeat resolution
+        state.playback.queue_track_ids = vec!["a".into(), "b".into()];
+        state.playback.current_track_id = "b".into();
+        state.playback.shuffle = false;
+        state.playback.repeat_mode = "off".into();
+        assert_eq!(state.resolve_next_track_id(false, false), None);
+        assert_eq!(state.resolve_next_track_id(true, true), Some("a".into()));
+
+        state.playback.repeat_mode = "one".into();
+        assert_eq!(state.resolve_next_track_id(false, false), Some("b".into()));
+
+        state.playback.repeat_mode = "all".into();
+        assert_eq!(state.resolve_next_track_id(false, false), Some("a".into()));
+        assert_eq!(state.resolve_prev_track_id(), Some("a".into()));
     }
 }

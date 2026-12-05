@@ -5,6 +5,7 @@ import {
   Cpu,
   Disc3,
   HelpCircle,
+  Heart,
   Package,
   Search,
   Settings,
@@ -26,6 +27,7 @@ interface NavItem {
 export function LeftNavigationRail() {
   const activeRoute = useAudioStore((s) => s.activeRoute);
   const setActiveRoute = useAudioStore((s) => s.setActiveRoute);
+  const setLibraryInitialTab = useAudioStore((s) => s.setLibraryInitialTab);
   const sidebarCollapsed = useAudioStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useAudioStore((s) => s.toggleSidebar);
   const setCommandPaletteOpen = useAudioStore((s) => s.setCommandPaletteOpen);
@@ -170,6 +172,21 @@ export function LeftNavigationRail() {
               </div>
             )}
             <ul className="space-y-1">
+              {group.title === 'Library' && (
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLibraryInitialTab('playlists');
+                      setActiveRoute('library');
+                    }}
+                    className="flex w-full items-center gap-3 rounded-[8px] px-2.5 py-2 text-left text-[13px] font-medium text-[#9AA4B2] transition-colors duration-150 hover:bg-[#1C222D] hover:text-[#F2F4F8] focus-visible:outline-2 focus-visible:outline-[#38BDF8]"
+                  >
+                    <Heart className="h-4 w-4 shrink-0 text-[#F43F5E]" aria-hidden="true" />
+                    {!sidebarCollapsed && <span className="truncate">Playlists &amp; Favorites</span>}
+                  </button>
+                </li>
+              )}
               {group.items.map((item) => {
                 const Icon = item.icon;
                 const isActive = activeRoute === item.id;

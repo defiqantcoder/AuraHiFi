@@ -38,6 +38,10 @@ impl LibraryWatcher {
         let _ = self._watcher.unwatch(path);
         Ok(())
     }
+
+    pub fn split(self) -> (RecommendedWatcher, Receiver<notify::Result<Event>>) {
+        (self._watcher, self.rx)
+    }
 }
 
 pub fn is_audio_or_cue_event(event: &Event) -> bool {

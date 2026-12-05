@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   AlignLeft,
   Cpu,
+  Heart,
   ListMusic,
   Lock,
   Pause,
@@ -28,6 +29,7 @@ export function TransportBar() {
   const toggleDrawer = useAudioStore((s) => s.toggleDrawer);
   const signalPathInspectorOpen = useAudioStore((s) => s.signalPathInspectorOpen);
   const setSignalPathInspectorOpen = useAudioStore((s) => s.setSignalPathInspectorOpen);
+  const toggleTrackFavorite = useAudioStore((s) => s.toggleTrackFavorite);
 
   const [livePosMs, setLivePosMs] = useState<number>(playback?.positionMs ?? 0);
   const [showLockTooltip, setShowLockTooltip] = useState(false);
@@ -101,10 +103,30 @@ export function TransportBar() {
     >
       {/* Left Zone: Album Art, Track Info & Clickable Signal Path Pill */}
       <div className="flex min-w-0 w-[320px] shrink-0 items-center gap-3">
-        <AlbumArtwork theme={currentTrack.artworkTheme} title={currentTrack.title} size="md" />
+        <AlbumArtwork
+          theme={currentTrack.artworkTheme}
+          title={currentTrack.title}
+          coverArtUrl={currentTrack.coverArtUrl}
+          size="md"
+        />
         <div className="min-w-0 flex-1">
-          <div className="truncate font-display text-sm font-semibold text-[#F2F4F8]">
-            {currentTrack.title}
+          <div className="flex items-center gap-1.5">
+            <div className="truncate font-display text-sm font-semibold text-[#F2F4F8]">
+              {currentTrack.title}
+            </div>
+            <button
+              type="button"
+              onClick={() => void toggleTrackFavorite(currentTrack.id)}
+              aria-label={currentTrack.isFavorite ? 'Remove from Favorites' : 'Add to Favorites'}
+              className="shrink-0 rounded p-0.5 text-[#9AA4B2] transition hover:text-[#F43F5E]"
+            >
+              <Heart
+                className={`h-3.5 w-3.5 ${
+                  currentTrack.isFavorite ? 'fill-[#F43F5E] text-[#F43F5E]' : ''
+                }`}
+                aria-hidden="true"
+              />
+            </button>
           </div>
           <div className="truncate text-xs text-[#9AA4B2]">{currentTrack.artist}</div>
           <button

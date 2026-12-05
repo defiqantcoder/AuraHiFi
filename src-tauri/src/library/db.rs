@@ -1,6 +1,6 @@
 //! SQLite + sqlite-vec embedded library database engine for AuraHiFi.
 
-use crate::models::{LibraryFolder, TrackSummary};
+use crate::models::{LibraryFolder, TrackSummary, UserPlaylist};
 use rusqlite::{params, Connection, Result};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -118,10 +118,37 @@ impl LibraryDb {
                 replay_gain_track_db REAL NOT NULL,
                 mbid_recording TEXT NOT NULL,
                 artwork_theme TEXT NOT NULL,
+                cover_art_url TEXT,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                play_count INTEGER NOT NULL DEFAULT 0,
+                last_played_at INTEGER,
                 waveform_peaks TEXT NOT NULL,
                 folder_id TEXT,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY(folder_id) REFERENCES library_folders(id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS albums (
+                album_key TEXT PRIMARY KEY,
+                album TEXT NOT NULL,
+                album_artist TEXT NOT NULL,
+                cover_art_url TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS playlists (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS playlist_tracks (
+                playlist_id TEXT NOT NULL,
+                track_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                PRIMARY KEY (playlist_id, position),
+                FOREIGN KEY(playlist_id) REFERENCES playlists(id) ON DELETE CASCADE
             );
 
             CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);
@@ -129,6 +156,18 @@ impl LibraryDb {
             CREATE INDEX IF NOT EXISTS idx_tracks_path ON tracks(path);
         ",
         )?;
+
+        // Idempotent migrations for existing databases
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN cover_art_url TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE tracks ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tracks ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE tracks ADD COLUMN last_played_at INTEGER", []);
 
         // FTS5 Virtual Table for full-text search
         let _ = conn.execute_batch(
@@ -300,6 +339,58 @@ impl LibraryDb {
         Ok(())
     }
 
+    fn row_to_track_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackSummary> {
+        let is_dsd_int: i32 = row.get(18)?;
+        let is_atmos_int: i32 = row.get(20)?;
+        let waveform_str: String = row.get(29)?;
+        let waveform_peaks: Vec<f32> = serde_json::from_str(&waveform_str).unwrap_or_default();
+        let dsd_mult: Option<i32> = row.get(19)?;
+        let cue_start_i64: Option<i64> = row.get(3)?;
+        let cue_end_i64: Option<i64> = row.get(4)?;
+        let dur_i64: i64 = row.get(12)?;
+        let cover_art_url: Option<String> = row.get(30)?;
+        let is_favorite_int: i32 = row.get(31)?;
+        let play_count_i32: i32 = row.get(32)?;
+        let last_played_i64: Option<i64> = row.get(33)?;
+
+        Ok(TrackSummary {
+            id: row.get(0)?,
+            path: row.get(1)?,
+            cue_parent_path: row.get(2)?,
+            cue_start_ms: cue_start_i64.map(|v| v as u64),
+            cue_end_ms: cue_end_i64.map(|v| v as u64),
+            cue_index: row.get(5)?,
+            title: row.get(6)?,
+            artist: row.get(7)?,
+            album: row.get(8)?,
+            album_artist: row.get(9)?,
+            genre: row.get(10)?,
+            year: row.get::<_, i32>(11)? as u32,
+            duration_ms: dur_i64 as u64,
+            codec: row.get(13)?,
+            sample_rate_hz: row.get::<_, i32>(14)? as u32,
+            bit_depth: row.get::<_, i32>(15)? as u16,
+            channels: row.get::<_, i32>(16)? as u16,
+            channel_layout: row.get(17)?,
+            is_dsd: is_dsd_int != 0,
+            dsd_rate_multiplier: dsd_mult.map(|m| m as u16),
+            is_atmos: is_atmos_int != 0,
+            bpm: row.get::<_, i32>(21)? as u32,
+            musical_key: row.get(22)?,
+            dynamic_range_dr: row.get::<_, i32>(23)? as u32,
+            integrated_lufs: row.get(24)?,
+            true_peak_dbtp: row.get(25)?,
+            replay_gain_track_db: row.get(26)?,
+            mbid_recording: row.get(27)?,
+            artwork_theme: row.get(28)?,
+            cover_art_url,
+            is_favorite: is_favorite_int != 0,
+            play_count: play_count_i32.max(0) as u32,
+            last_played_at: last_played_i64.map(|v| v as u64),
+            waveform_peaks,
+        })
+    }
+
     // --- Tracks CRUD ---
     pub fn list_tracks(&self) -> Result<Vec<TrackSummary>> {
         let conn = self.conn.lock().unwrap();
@@ -310,55 +401,14 @@ impl LibraryDb {
                    codec, sample_rate_hz, bit_depth, channels, channel_layout,
                    is_dsd, dsd_rate_multiplier, is_atmos, bpm, musical_key,
                    dynamic_range_dr, integrated_lufs, true_peak_dbtp, replay_gain_track_db,
-                   mbid_recording, artwork_theme, waveform_peaks
+                   mbid_recording, artwork_theme, waveform_peaks, cover_art_url,
+                   is_favorite, play_count, last_played_at
             FROM tracks
             ORDER BY artist ASC, album ASC, title ASC
         ",
         )?;
 
-        let rows = stmt.query_map([], |row| {
-            let is_dsd_int: i32 = row.get(18)?;
-            let is_atmos_int: i32 = row.get(20)?;
-            let waveform_str: String = row.get(29)?;
-            let waveform_peaks: Vec<f32> = serde_json::from_str(&waveform_str).unwrap_or_default();
-            let dsd_mult: Option<i32> = row.get(19)?;
-            let cue_start_i64: Option<i64> = row.get(3)?;
-            let cue_end_i64: Option<i64> = row.get(4)?;
-            let dur_i64: i64 = row.get(12)?;
-
-            Ok(TrackSummary {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                cue_parent_path: row.get(2)?,
-                cue_start_ms: cue_start_i64.map(|v| v as u64),
-                cue_end_ms: cue_end_i64.map(|v| v as u64),
-                cue_index: row.get(5)?,
-                title: row.get(6)?,
-                artist: row.get(7)?,
-                album: row.get(8)?,
-                album_artist: row.get(9)?,
-                genre: row.get(10)?,
-                year: row.get::<_, i32>(11)? as u32,
-                duration_ms: dur_i64 as u64,
-                codec: row.get(13)?,
-                sample_rate_hz: row.get::<_, i32>(14)? as u32,
-                bit_depth: row.get::<_, i32>(15)? as u16,
-                channels: row.get::<_, i32>(16)? as u16,
-                channel_layout: row.get(17)?,
-                is_dsd: is_dsd_int != 0,
-                dsd_rate_multiplier: dsd_mult.map(|m| m as u16),
-                is_atmos: is_atmos_int != 0,
-                bpm: row.get::<_, i32>(21)? as u32,
-                musical_key: row.get(22)?,
-                dynamic_range_dr: row.get::<_, i32>(23)? as u32,
-                integrated_lufs: row.get(24)?,
-                true_peak_dbtp: row.get(25)?,
-                replay_gain_track_db: row.get(26)?,
-                mbid_recording: row.get(27)?,
-                artwork_theme: row.get(28)?,
-                waveform_peaks,
-            })
-        })?;
+        let rows = stmt.query_map([], Self::row_to_track_summary)?;
 
         let mut tracks = Vec::new();
         for r in rows {
@@ -385,14 +435,14 @@ impl LibraryDb {
                 codec, sample_rate_hz, bit_depth, channels, channel_layout,
                 is_dsd, dsd_rate_multiplier, is_atmos, bpm, musical_key,
                 dynamic_range_dr, integrated_lufs, true_peak_dbtp, replay_gain_track_db,
-                mbid_recording, artwork_theme, waveform_peaks, folder_id, created_at
+                mbid_recording, artwork_theme, waveform_peaks, folder_id, cover_art_url, created_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17, ?18,
                 ?19, ?20, ?21, ?22, ?23,
                 ?24, ?25, ?26, ?27,
-                ?28, ?29, ?30, ?31, datetime('now')
+                ?28, ?29, ?30, ?31, ?32, datetime('now')
             ) ON CONFLICT(id) DO UPDATE SET
                 path = ?2,
                 cue_parent_path = ?3,
@@ -423,7 +473,8 @@ impl LibraryDb {
                 mbid_recording = ?28,
                 artwork_theme = ?29,
                 waveform_peaks = ?30,
-                folder_id = ?31",
+                folder_id = ?31,
+                cover_art_url = COALESCE(?32, tracks.cover_art_url)",
             params![
                 track.id,
                 track.path,
@@ -456,6 +507,26 @@ impl LibraryDb {
                 track.artwork_theme,
                 waveform_json,
                 folder_id,
+                track.cover_art_url,
+            ],
+        )?;
+
+        let album_key = format!(
+            "{}::{}",
+            track.album_artist.to_lowercase(),
+            track.album.to_lowercase()
+        );
+        conn.execute(
+            "INSERT INTO albums (album_key, album, album_artist, cover_art_url, updated_at)
+             VALUES (?1, ?2, ?3, ?4, datetime('now'))
+             ON CONFLICT(album_key) DO UPDATE SET
+                cover_art_url = COALESCE(?4, albums.cover_art_url),
+                updated_at = datetime('now')",
+            params![
+                album_key,
+                track.album,
+                track.album_artist,
+                track.cover_art_url
             ],
         )?;
 
@@ -490,7 +561,8 @@ impl LibraryDb {
                    t.codec, t.sample_rate_hz, t.bit_depth, t.channels, t.channel_layout,
                    t.is_dsd, t.dsd_rate_multiplier, t.is_atmos, t.bpm, t.musical_key,
                    t.dynamic_range_dr, t.integrated_lufs, t.true_peak_dbtp, t.replay_gain_track_db,
-                   t.mbid_recording, t.artwork_theme, t.waveform_peaks
+                   t.mbid_recording, t.artwork_theme, t.waveform_peaks, t.cover_art_url,
+                   t.is_favorite, t.play_count, t.last_played_at
             FROM tracks t
             JOIN tracks_fts fts ON t.rowid = fts.rowid
             WHERE tracks_fts MATCH ?1
@@ -499,49 +571,7 @@ impl LibraryDb {
         ",
         )?;
 
-        let rows = stmt.query_map(params![fts_query], |row| {
-            let is_dsd_int: i32 = row.get(18)?;
-            let is_atmos_int: i32 = row.get(20)?;
-            let waveform_str: String = row.get(29)?;
-            let waveform_peaks: Vec<f32> = serde_json::from_str(&waveform_str).unwrap_or_default();
-            let dsd_mult: Option<i32> = row.get(19)?;
-            let cue_start_i64: Option<i64> = row.get(3)?;
-            let cue_end_i64: Option<i64> = row.get(4)?;
-            let dur_i64: i64 = row.get(12)?;
-
-            Ok(TrackSummary {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                cue_parent_path: row.get(2)?,
-                cue_start_ms: cue_start_i64.map(|v| v as u64),
-                cue_end_ms: cue_end_i64.map(|v| v as u64),
-                cue_index: row.get(5)?,
-                title: row.get(6)?,
-                artist: row.get(7)?,
-                album: row.get(8)?,
-                album_artist: row.get(9)?,
-                genre: row.get(10)?,
-                year: row.get::<_, i32>(11)? as u32,
-                duration_ms: dur_i64 as u64,
-                codec: row.get(13)?,
-                sample_rate_hz: row.get::<_, i32>(14)? as u32,
-                bit_depth: row.get::<_, i32>(15)? as u16,
-                channels: row.get::<_, i32>(16)? as u16,
-                channel_layout: row.get(17)?,
-                is_dsd: is_dsd_int != 0,
-                dsd_rate_multiplier: dsd_mult.map(|m| m as u16),
-                is_atmos: is_atmos_int != 0,
-                bpm: row.get::<_, i32>(21)? as u32,
-                musical_key: row.get(22)?,
-                dynamic_range_dr: row.get::<_, i32>(23)? as u32,
-                integrated_lufs: row.get(24)?,
-                true_peak_dbtp: row.get(25)?,
-                replay_gain_track_db: row.get(26)?,
-                mbid_recording: row.get(27)?,
-                artwork_theme: row.get(28)?,
-                waveform_peaks,
-            })
-        })?;
+        let rows = stmt.query_map(params![fts_query], Self::row_to_track_summary)?;
 
         let mut results = Vec::new();
         for r in rows {
@@ -664,6 +694,33 @@ impl LibraryDb {
         Ok(())
     }
 
+    pub fn update_track_cover_art(
+        &self,
+        track_id: Option<&str>,
+        album: Option<&str>,
+        cover_art_url: &str,
+    ) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut updated = 0usize;
+        if let Some(tid) = track_id {
+            updated += conn.execute(
+                "UPDATE tracks SET cover_art_url = ?1 WHERE id = ?2",
+                params![cover_art_url, tid],
+            )?;
+        }
+        if let Some(alb) = album {
+            updated += conn.execute(
+                "UPDATE tracks SET cover_art_url = ?1 WHERE album = ?2",
+                params![cover_art_url, alb],
+            )?;
+            let _ = conn.execute(
+                "UPDATE albums SET cover_art_url = ?1, updated_at = datetime('now') WHERE album = ?2",
+                params![cover_art_url, alb],
+            );
+        }
+        Ok(updated)
+    }
+
     pub fn get_track_by_id(&self, track_id: &str) -> Result<Option<TrackSummary>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -673,56 +730,154 @@ impl LibraryDb {
                    codec, sample_rate_hz, bit_depth, channels, channel_layout,
                    is_dsd, dsd_rate_multiplier, is_atmos, bpm, musical_key,
                    dynamic_range_dr, integrated_lufs, true_peak_dbtp, replay_gain_track_db,
-                   mbid_recording, artwork_theme, waveform_peaks
+                   mbid_recording, artwork_theme, waveform_peaks, cover_art_url,
+                   is_favorite, play_count, last_played_at
             FROM tracks WHERE id = ?1
         ",
         )?;
         let mut rows = stmt.query(params![track_id])?;
         if let Some(row) = rows.next()? {
-            let is_dsd_int: i32 = row.get(18)?;
-            let is_atmos_int: i32 = row.get(20)?;
-            let waveform_str: String = row.get(29)?;
-            let waveform_peaks: Vec<f32> = serde_json::from_str(&waveform_str).unwrap_or_default();
-            let dsd_mult: Option<i32> = row.get(19)?;
-            let cue_start_i64: Option<i64> = row.get(3)?;
-            let cue_end_i64: Option<i64> = row.get(4)?;
-            let dur_i64: i64 = row.get(12)?;
-
-            Ok(Some(TrackSummary {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                cue_parent_path: row.get(2)?,
-                cue_start_ms: cue_start_i64.map(|v| v as u64),
-                cue_end_ms: cue_end_i64.map(|v| v as u64),
-                cue_index: row.get(5)?,
-                title: row.get(6)?,
-                artist: row.get(7)?,
-                album: row.get(8)?,
-                album_artist: row.get(9)?,
-                genre: row.get(10)?,
-                year: row.get::<_, i32>(11)? as u32,
-                duration_ms: dur_i64 as u64,
-                codec: row.get(13)?,
-                sample_rate_hz: row.get::<_, i32>(14)? as u32,
-                bit_depth: row.get::<_, i32>(15)? as u16,
-                channels: row.get::<_, i32>(16)? as u16,
-                channel_layout: row.get(17)?,
-                is_dsd: is_dsd_int != 0,
-                dsd_rate_multiplier: dsd_mult.map(|m| m as u16),
-                is_atmos: is_atmos_int != 0,
-                bpm: row.get::<_, i32>(21)? as u32,
-                musical_key: row.get(22)?,
-                dynamic_range_dr: row.get::<_, i32>(23)? as u32,
-                integrated_lufs: row.get(24)?,
-                true_peak_dbtp: row.get(25)?,
-                replay_gain_track_db: row.get(26)?,
-                mbid_recording: row.get(27)?,
-                artwork_theme: row.get(28)?,
-                waveform_peaks,
-            }))
+            Ok(Some(Self::row_to_track_summary(row)?))
         } else {
             Ok(None)
         }
+    }
+
+    pub fn toggle_track_favorite(&self, track_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let current: i32 = conn
+            .query_row(
+                "SELECT is_favorite FROM tracks WHERE id = ?1",
+                params![track_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let next = if current != 0 { 0 } else { 1 };
+        conn.execute(
+            "UPDATE tracks SET is_favorite = ?1 WHERE id = ?2",
+            params![next, track_id],
+        )?;
+        Ok(next != 0)
+    }
+
+    pub fn record_track_play(&self, track_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = crate::state::now_ms() as i64;
+        conn.execute(
+            "UPDATE tracks SET play_count = play_count + 1, last_played_at = ?1 WHERE id = ?2",
+            params![now, track_id],
+        )?;
+        Ok(())
+    }
+
+    // --- User Playlists CRUD ---
+    pub fn list_playlists(&self) -> Result<Vec<UserPlaylist>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, created_at_ms, updated_at_ms FROM playlists ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? as u64,
+                row.get::<_, i64>(3)? as u64,
+            ))
+        })?;
+        let mut playlists = Vec::new();
+        for row in rows {
+            let (id, name, created_at_ms, updated_at_ms) = row?;
+            let mut trk_stmt = conn.prepare(
+                "SELECT track_id FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY position ASC",
+            )?;
+            let track_rows = trk_stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+            let mut track_ids = Vec::new();
+            for tid in track_rows {
+                track_ids.push(tid?);
+            }
+            playlists.push(UserPlaylist {
+                id,
+                name,
+                track_ids,
+                created_at_ms,
+                updated_at_ms,
+            });
+        }
+        Ok(playlists)
+    }
+
+    pub fn create_playlist(&self, name: &str) -> Result<UserPlaylist> {
+        let conn = self.conn.lock().unwrap();
+        let now = crate::state::now_ms();
+        let id = format!("pl-{}", uuid_simple(&format!("{name}-{now}")));
+        conn.execute(
+            "INSERT INTO playlists (id, name, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, now as i64, now as i64],
+        )?;
+        Ok(UserPlaylist {
+            id,
+            name: name.to_string(),
+            track_ids: Vec::new(),
+            created_at_ms: now,
+            updated_at_ms: now,
+        })
+    }
+
+    pub fn rename_playlist(&self, id: &str, name: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = crate::state::now_ms() as i64;
+        conn.execute(
+            "UPDATE playlists SET name = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![name, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_playlist(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+            params![id],
+        )?;
+        conn.execute("DELETE FROM playlists WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn add_tracks_to_playlist(&self, playlist_id: &str, track_ids: &[String]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let max_pos: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) FROM playlist_tracks WHERE playlist_id = ?1",
+                params![playlist_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(-1);
+        for (pos, tid) in (max_pos + 1..).zip(track_ids.iter()) {
+            conn.execute(
+                "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+                params![playlist_id, tid, pos],
+            )?;
+        }
+        let now = crate::state::now_ms() as i64;
+        conn.execute(
+            "UPDATE playlists SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now, playlist_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
+            params![playlist_id, track_id],
+        )?;
+        let now = crate::state::now_ms() as i64;
+        conn.execute(
+            "UPDATE playlists SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now, playlist_id],
+        )?;
+        Ok(())
     }
 
     // --- Installed Addons ---

@@ -22,6 +22,7 @@ import {
   type TelemetryFrame,
   type TrackSummary,
   type TransportCommand,
+  type UserPlaylist,
 } from '../lib/audioBridge';
 
 export type WorkspaceRoute =
@@ -77,6 +78,8 @@ interface AudioStoreState {
   lyricsCache: Record<string, LyricsPayload>;
   dacProbes: Record<string, DacProbeReport>;
   smartPlaylistTracks: TrackSummary[];
+  playlists: UserPlaylist[];
+  libraryInitialTab: string | null;
   lastScanJob: ScanJobId | null;
 
   // Policy & Engine settings
@@ -163,11 +166,30 @@ interface AudioStoreState {
   triggerUsbReconnect: () => Promise<void>;
   triggerAlsaEbusy: (holdingProcess?: string, holdingPid?: number) => Promise<void>;
   claimDbusReservation: () => Promise<void>;
-  commitAlbumMetadata: (albumId: string, fields: Record<string, string>) => Promise<void>;
+  commitAlbumMetadata: (
+    albumId: string,
+    fields: Record<string, string>,
+    trackIds?: string[]
+  ) => Promise<void>;
   triggerMusicBrainz503: () => Promise<void>;
   launchSimilarAiRadio: (trackId: string) => Promise<void>;
   applySignalPathPreviewPreset: (preset: SignalPathPreviewPreset) => Promise<void>;
   subscribeTelemetry: (cb: (frame: TelemetryFrame) => void) => () => void;
+
+  // User Playlists, Favorites & Queue Management
+  setLibraryInitialTab: (tab: string | null) => void;
+  refreshPlaylists: () => Promise<void>;
+  createPlaylist: (name: string) => Promise<UserPlaylist>;
+  renamePlaylist: (id: string, name: string) => Promise<void>;
+  deletePlaylist: (id: string) => Promise<void>;
+  addTracksToPlaylist: (playlistId: string, trackIds: string[]) => Promise<void>;
+  removeTrackFromPlaylist: (playlistId: string, trackId: string) => Promise<void>;
+  toggleTrackFavorite: (trackId: string) => Promise<void>;
+  playNextTrack: (trackId: string) => Promise<void>;
+  addToQueue: (trackIds: string[]) => Promise<void>;
+  removeFromQueue: (index: number) => Promise<void>;
+  reorderQueue: (fromIndex: number, toIndex: number) => Promise<void>;
+  clearQueue: () => Promise<void>;
 }
 
 let hardwareUnsub: (() => void) | null = null;
@@ -207,8 +229,8 @@ export const useAudioStore = create<AudioStoreState>((set, get) => ({
       : 'auto',
   geminiModel:
     typeof localStorage !== 'undefined'
-      ? localStorage.getItem('aurahifi_gemini_model') || 'gemini-3.8-flash'
-      : 'gemini-3.8-flash',
+      ? localStorage.getItem('aurahifi_gemini_model') || 'gemini-2.5-flash'
+      : 'gemini-2.5-flash',
   credentialStatuses: {},
 
   devices: [],
@@ -220,6 +242,8 @@ export const useAudioStore = create<AudioStoreState>((set, get) => ({
   lyricsCache: {},
   dacProbes: {},
   smartPlaylistTracks: [],
+  playlists: [],
+  libraryInitialTab: null,
   lastScanJob: null,
 
   exclusiveAlsaPolicy: true,
@@ -239,21 +263,45 @@ export const useAudioStore = create<AudioStoreState>((set, get) => ({
   init: async () => {
     if (get().initialized) return;
 
-    const [devices, tracks, playback, signalPath, spatialConfig, addons, onboardingStatus, libraryFolders] =
-      await Promise.all([
-        audioBridge.listAudioDevices(),
-        audioBridge.listTracks(),
-        audioBridge.getPlaybackState(),
-        audioBridge.getSignalPath(),
-        audioBridge.getSpatialConfig(),
-        audioBridge.listStoreAddons(),
-        audioBridge.getOnboardingStatus(),
-        audioBridge.listLibraryFolders(),
-      ]);
+    const [
+      devices,
+      tracks,
+      playback,
+      signalPath,
+      spatialConfig,
+      addons,
+      onboardingStatus,
+      libraryFolders,
+      engineSettings,
+      playlists,
+    ] = await Promise.all([
+      audioBridge.listAudioDevices(),
+      audioBridge.listTracks(),
+      audioBridge.getPlaybackState(),
+      audioBridge.getSignalPath(),
+      audioBridge.getSpatialConfig(),
+      audioBridge.listStoreAddons(),
+      audioBridge.getOnboardingStatus(),
+      audioBridge.listLibraryFolders(),
+      audioBridge.getEngineSettings().catch(() => null),
+      audioBridge.listPlaylists().catch(() => []),
+    ]);
 
     const initialLyrics = playback?.currentTrackId
       ? await audioBridge.getLyrics(playback.currentTrackId).catch(() => null)
       : null;
+
+    set({ playlists });
+
+    if (engineSettings) {
+      set({
+        ringBufferMb: engineSettings.ringBufferMb,
+        gaplessEnabled: engineSettings.gaplessEnabled,
+        mpris2Enabled: engineSettings.mpris2Enabled,
+        minimizeToTray: engineSettings.minimizeToTray,
+        preventSleep: engineSettings.preventSleep,
+      });
+    }
 
     if (hardwareUnsub) {
       hardwareUnsub();
@@ -566,14 +614,18 @@ export const useAudioStore = create<AudioStoreState>((set, get) => ({
   setAutoSwitchExternalDacPolicy: (enabled) => set({ autoSwitchExternalDacPolicy: enabled }),
   setSafePauseOnDisconnectPolicy: (enabled) => set({ safePauseOnDisconnectPolicy: enabled }),
 
-  updateEngineSettings: (patch) =>
-    set((s) => ({
-      ringBufferMb: patch.ringBufferMb ?? s.ringBufferMb,
-      gaplessEnabled: patch.gaplessEnabled ?? s.gaplessEnabled,
-      mpris2Enabled: patch.mpris2Enabled ?? s.mpris2Enabled,
-      minimizeToTray: patch.minimizeToTray ?? s.minimizeToTray,
-      preventSleep: patch.preventSleep ?? s.preventSleep,
-    })),
+  updateEngineSettings: (patch) => {
+    const cur = get();
+    const next = {
+      ringBufferMb: patch.ringBufferMb ?? cur.ringBufferMb,
+      gaplessEnabled: patch.gaplessEnabled ?? cur.gaplessEnabled,
+      mpris2Enabled: patch.mpris2Enabled ?? cur.mpris2Enabled,
+      minimizeToTray: patch.minimizeToTray ?? cur.minimizeToTray,
+      preventSleep: patch.preventSleep ?? cur.preventSleep,
+    };
+    set(next);
+    void audioBridge.saveEngineSettings(next).catch(() => {});
+  },
 
   simulateUsbDacPlugIn: async (autoSwitch = true) => {
     const { signalPath } = await audioBridge.simulateUsbDacPlugIn(autoSwitch);
@@ -643,8 +695,22 @@ export const useAudioStore = create<AudioStoreState>((set, get) => ({
     set({ signalPath, devices, playback });
   },
 
-  commitAlbumMetadata: async (_albumId, _fields) => {
-    // Local metadata commit stub
+  commitAlbumMetadata: async (albumId, fields, trackIds) => {
+    const state = get();
+    const targetTrackIds =
+      trackIds && trackIds.length > 0
+        ? trackIds
+        : state.tracks.filter((t) => t.album === albumId).map((t) => t.id);
+
+    if (targetTrackIds.length === 0 || Object.keys(fields).length === 0) {
+      return;
+    }
+
+    await Promise.all(
+      targetTrackIds.map((tid) => audioBridge.applyApprovedTagDiff(tid, fields))
+    );
+    const refreshed = await audioBridge.listTracks();
+    set({ tracks: refreshed });
   },
 
   triggerMusicBrainz503: async () => {
@@ -710,4 +776,73 @@ export const useAudioStore = create<AudioStoreState>((set, get) => ({
   },
 
   subscribeTelemetry: (cb) => audioBridge.subscribeTelemetry(cb),
+
+  setLibraryInitialTab: (tab) => set({ libraryInitialTab: tab }),
+
+  refreshPlaylists: async () => {
+    const playlists = await audioBridge.listPlaylists();
+    set({ playlists });
+  },
+
+  createPlaylist: async (name) => {
+    const pl = await audioBridge.createPlaylist(name);
+    const playlists = await audioBridge.listPlaylists();
+    set({ playlists });
+    return pl;
+  },
+
+  renamePlaylist: async (id, name) => {
+    await audioBridge.renamePlaylist(id, name);
+    const playlists = await audioBridge.listPlaylists();
+    set({ playlists });
+  },
+
+  deletePlaylist: async (id) => {
+    await audioBridge.deletePlaylist(id);
+    const playlists = await audioBridge.listPlaylists();
+    set({ playlists });
+  },
+
+  addTracksToPlaylist: async (playlistId, trackIds) => {
+    await audioBridge.addTracksToPlaylist(playlistId, trackIds);
+    const playlists = await audioBridge.listPlaylists();
+    set({ playlists });
+  },
+
+  removeTrackFromPlaylist: async (playlistId, trackId) => {
+    await audioBridge.removeTrackFromPlaylist(playlistId, trackId);
+    const playlists = await audioBridge.listPlaylists();
+    set({ playlists });
+  },
+
+  toggleTrackFavorite: async (trackId) => {
+    const nextFav = await audioBridge.toggleTrackFavorite(trackId);
+    set((s) => ({
+      tracks: s.tracks.map((t) => (t.id === trackId ? { ...t, isFavorite: nextFav } : t)),
+    }));
+  },
+
+  playNextTrack: async (trackId) => {
+    await get().sendTransport({ type: 'PlayNext', trackId });
+  },
+
+  addToQueue: async (trackIds) => {
+    await get().sendTransport({ type: 'AddToQueue', trackIds });
+  },
+
+  removeFromQueue: async (index) => {
+    await get().sendTransport({ type: 'RemoveFromQueue', index });
+  },
+
+  reorderQueue: async (fromIndex, toIndex) => {
+    await get().sendTransport({
+      type: 'ReorderQueue',
+      fromIndex,
+      toIndex,
+    });
+  },
+
+  clearQueue: async () => {
+    await get().sendTransport({ type: 'ClearQueue' });
+  },
 }));

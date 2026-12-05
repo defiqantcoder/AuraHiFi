@@ -39,6 +39,10 @@ export function SmartPlaylistView() {
   const playback = useAudioStore((s) => s.playback);
   const smartPlaylistSeedTrackId = useAudioStore((s) => s.smartPlaylistSeedTrackId);
   const playTrack = useAudioStore((s) => s.playTrack);
+  const playlists = useAudioStore((s) => s.playlists);
+  const playNextTrack = useAudioStore((s) => s.playNextTrack);
+  const addToQueue = useAudioStore((s) => s.addToQueue);
+  const addTracksToPlaylist = useAudioStore((s) => s.addTracksToPlaylist);
   const generateSmartPlaylist = useAudioStore((s) => s.generateSmartPlaylist);
   const smartPlaylistEngineMode = useAudioStore((s) => s.smartPlaylistEngineMode);
   const setSmartPlaylistEngineMode = useAudioStore((s) => s.setSmartPlaylistEngineMode);
@@ -91,15 +95,30 @@ export function SmartPlaylistView() {
   const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsGenerating(true);
-    await generateSmartPlaylist({
-      mode: modeTab === 'clap_vibe' ? 'clap_vibe' : modeTab === 'bliss_acoustic' ? 'bliss_acoustic' : 'hybrid',
-      prompt,
-      seedTrackId: seedTrack?.id,
-      formatFilter: losslessHiResOnly ? 'all' : 'all',
-      maxTracks: trackCount,
-    });
-    setResults(computeCurrent());
-    setIsGenerating(false);
+    try {
+      await generateSmartPlaylist({
+        mode: modeTab === 'clap_vibe' ? 'clap_vibe' : modeTab === 'bliss_acoustic' ? 'bliss_acoustic' : 'hybrid',
+        prompt,
+        seedTrackId: seedTrack?.id,
+        formatFilter: losslessHiResOnly ? 'hires_pcm' : 'all',
+        maxTracks: trackCount,
+      });
+      const returnedTracks = useAudioStore.getState().smartPlaylistTracks;
+      if (returnedTracks.length > 0) {
+        setResults(
+          returnedTracks.map((track, idx) => ({
+            track,
+            matchScorePct: Math.max(60, 98 - idx * 3),
+            transitionNote: `${track.bpm} BPM · ${track.musicalKey} · DR${track.dynamicRangeDr}`,
+            transitionTone: 'smooth',
+          }))
+        );
+      } else {
+        setResults([]);
+      }
+    } finally {
+      setIsGenerating(false);
+    }
   };
 
   const bpmMinPct = ((bpmMin - 50) / (160 - 50)) * 100;
@@ -277,7 +296,12 @@ export function SmartPlaylistView() {
                 </select>
 
                 <div className="flex items-center gap-3 rounded-[10px] border border-[#2B3342] bg-[#0B0D10] p-2.5">
-                  <AlbumArtwork theme={seedTrack.artworkTheme} title={seedTrack.title} size="sm" />
+                  <AlbumArtwork
+                    theme={seedTrack.artworkTheme}
+                    title={seedTrack.title}
+                    coverArtUrl={seedTrack.coverArtUrl}
+                    size="sm"
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-xs font-semibold text-[#F2F4F8]">
                       {seedTrack.title}
@@ -572,7 +596,12 @@ export function SmartPlaylistView() {
                           <span className="mono-telemetry w-5 shrink-0 text-xs text-[#9AA4B2]">
                             {String(idx + 1).padStart(2, '0')}
                           </span>
-                          <AlbumArtwork theme={track.artworkTheme} title={track.title} size="sm" />
+                          <AlbumArtwork
+                            theme={track.artworkTheme}
+                            title={track.title}
+                            coverArtUrl={track.coverArtUrl}
+                            size="sm"
+                          />
                           <div className="min-w-0 flex-1">
                             <div className="truncate text-sm font-medium text-[#F2F4F8]">
                               {track.title}
@@ -583,9 +612,45 @@ export function SmartPlaylistView() {
                           </div>
                         </button>
 
-                        <span className="mono-telemetry shrink-0 text-xs text-[#9AA4B2]">
-                          {formatTimecode(track.durationMs)}
-                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void playNextTrack(track.id)}
+                            className="rounded border border-[#2B3342] bg-[#14181F] px-2 py-0.5 text-[10px] text-[#9AA4B2] hover:border-[#38BDF8] hover:text-[#F2F4F8]"
+                          >
+                            Play Next
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void addToQueue([track.id])}
+                            className="rounded border border-[#2B3342] bg-[#14181F] px-2 py-0.5 text-[10px] text-[#9AA4B2] hover:border-[#38BDF8] hover:text-[#F2F4F8]"
+                          >
+                            + Queue
+                          </button>
+                          {playlists.length > 0 && (
+                            <select
+                              aria-label={`Add ${track.title} to playlist`}
+                              defaultValue=""
+                              onChange={(e) => {
+                                if (e.target.value) {
+                                  void addTracksToPlaylist(e.target.value, [track.id]);
+                                  e.target.value = '';
+                                }
+                              }}
+                              className="rounded border border-[#2B3342] bg-[#14181F] px-1.5 py-0.5 text-[10px] text-[#9AA4B2]"
+                            >
+                              <option value="">+ Playlist</option>
+                              {playlists.map((pl) => (
+                                <option key={pl.id} value={pl.id}>
+                                  {pl.name}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          <span className="mono-telemetry shrink-0 text-xs text-[#9AA4B2]">
+                            {formatTimecode(track.durationMs)}
+                          </span>
+                        </div>
                       </div>
 
                       {/* Bottom Row: Monospace BPM/Key/Format Badges + Match Score % Bar */}

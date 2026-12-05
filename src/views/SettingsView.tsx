@@ -645,8 +645,8 @@ export function SettingsView() {
                     onChange={(e) => setGeminiModel(e.target.value)}
                     className="w-full md:w-80 rounded-[6px] border border-[#2B3342] bg-[#14181F] px-3 py-1.5 text-xs text-[#F2F4F8] focus:border-[#38BDF8] focus:outline-none"
                   >
-                    <option value="gemini-3.8-flash">gemini-3.8-flash (Recommended Default)</option>
-                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Free Tier Fast)</option>
+                    <option value="gemini-2.5-flash">gemini-2.5-flash (Recommended Default)</option>
+                    <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (Free Tier Fast)</option>
                   </select>
                 </div>
 

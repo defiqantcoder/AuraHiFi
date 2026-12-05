@@ -449,6 +449,52 @@ impl InnerState {
             .or_else(|| self.devices.first())
     }
 
+    pub fn resolve_next_track_id(&self, wrap_on_end: bool, manual_step: bool) -> Option<String> {
+        let queue: Vec<String> = if !self.playback.queue_track_ids.is_empty() {
+            self.playback.queue_track_ids.clone()
+        } else {
+            self.tracks.iter().map(|t| t.id.clone()).collect()
+        };
+        if queue.is_empty() {
+            return None;
+        }
+        if !manual_step && self.playback.repeat_mode == "one" {
+            return Some(self.playback.current_track_id.clone());
+        }
+        let cur_idx = queue
+            .iter()
+            .position(|id| id == &self.playback.current_track_id)
+            .unwrap_or(0);
+        if self.playback.shuffle && queue.len() > 1 {
+            let offset = ((now_ms() as usize) % (queue.len() - 1)) + 1;
+            return Some(queue[(cur_idx + offset) % queue.len()].clone());
+        }
+        if cur_idx + 1 < queue.len() {
+            Some(queue[cur_idx + 1].clone())
+        } else if manual_step || wrap_on_end || self.playback.repeat_mode == "all" {
+            Some(queue[0].clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn resolve_prev_track_id(&self) -> Option<String> {
+        let queue: Vec<String> = if !self.playback.queue_track_ids.is_empty() {
+            self.playback.queue_track_ids.clone()
+        } else {
+            self.tracks.iter().map(|t| t.id.clone()).collect()
+        };
+        if queue.is_empty() {
+            return None;
+        }
+        let cur_idx = queue
+            .iter()
+            .position(|id| id == &self.playback.current_track_id)
+            .unwrap_or(0);
+        let prev_idx = (cur_idx + queue.len() - 1) % queue.len();
+        Some(queue[prev_idx].clone())
+    }
+
     pub fn gemini_key_status(&self) -> GeminiApiKeyStatus {
         let masked_key = self.gemini_api_key.as_ref().map(|k| {
             if k.len() <= 8 {
@@ -1080,16 +1126,34 @@ pub struct AppState {
     pub audio_engine: Arc<AlsaOutputEngine>,
     pub next_sub_id: Arc<AtomicU64>,
     pub db: Arc<std::sync::Mutex<Option<crate::library::LibraryDb>>>,
+    pub art_cache_dir: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    pub library_watcher: Arc<std::sync::Mutex<Option<notify::RecommendedWatcher>>>,
     pub addon_manager: Arc<crate::addons::AddonManager>,
 }
 
 impl AppState {
     pub fn new() -> Self {
+        let mut inner = InnerState::new();
+        let store = tauri_plugin_keyring_store::KeyringStore::new("com.aurahifi.player");
+        let hydrated_key = match store.get_password("gemini") {
+            Ok(Some(k)) if !k.trim().is_empty() => Some(k.trim().to_string()),
+            _ => std::env::var("GEMINI_API_KEY")
+                .ok()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty()),
+        };
+        if let Some(key) = hydrated_key {
+            inner.gemini_api_key = Some(key);
+            inner.gemini_key_updated_at_ms = Some(now_ms());
+        }
+
         Self {
-            inner: Arc::new(RwLock::new(InnerState::new())),
+            inner: Arc::new(RwLock::new(inner)),
             audio_engine: Arc::new(AlsaOutputEngine::new()),
             next_sub_id: Arc::new(AtomicU64::new(1)),
             db: Arc::new(std::sync::Mutex::new(None)),
+            art_cache_dir: Arc::new(std::sync::Mutex::new(None)),
+            library_watcher: Arc::new(std::sync::Mutex::new(None)),
             addon_manager: Arc::new(crate::addons::AddonManager::new(None)),
         }
     }

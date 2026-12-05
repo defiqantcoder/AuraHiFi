@@ -278,6 +278,10 @@ async fn test_end_to_end_first_party_wasm_addons_execution() {
             replay_gain_track_db: -1.2,
             mbid_recording: "4f39a1c8-80e2-45e0-a611-29b9f1080c41".into(),
             artwork_theme: "midnight_indigo".into(),
+            cover_art_url: None,
+            is_favorite: false,
+            play_count: 0,
+            last_played_at: None,
             waveform_peaks: vec![0.3, 0.6, 0.9, 0.4],
         },
         TrackSummary {
@@ -310,6 +314,10 @@ async fn test_end_to_end_first_party_wasm_addons_execution() {
             replay_gain_track_db: 0.0,
             mbid_recording: "9e5c46b1-38cb-4e9e-9316-e41c3053f36a".into(),
             artwork_theme: "warm_amber".into(),
+            cover_art_url: None,
+            is_favorite: false,
+            play_count: 0,
+            last_played_at: None,
             waveform_peaks: vec![0.2, 0.5, 0.7, 0.3],
         },
     ];

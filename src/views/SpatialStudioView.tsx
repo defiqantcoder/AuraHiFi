@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -14,7 +14,7 @@ import {
   Waves,
 } from 'lucide-react';
 import { useAudioStore } from '../store/useAudioStore';
-import type { SpatialConfig } from '../lib/audioBridge';
+import { audioBridge, type SpatialConfig } from '../lib/audioBridge';
 import { ParametricEqEditor } from '../components/spatial/ParametricEqEditor';
 import { SpatialSoundstagePad } from '../components/spatial/SpatialSoundstagePad';
 
@@ -42,6 +42,16 @@ export const SpatialStudioView: React.FC = () => {
 
   const [showCustomSofaImport, setShowCustomSofaImport] = useState(false);
   const [customSofaNotice, setCustomSofaNotice] = useState<string | null>(null);
+  const [liveXruns, setLiveXruns] = useState(0);
+  const [liveBufferFillPct, setLiveBufferFillPct] = useState(0);
+
+  useEffect(() => {
+    const unsub = useAudioStore.getState().subscribeTelemetry((frame) => {
+      setLiveXruns(frame.xruns);
+      setLiveBufferFillPct(frame.bufferFillPct);
+    });
+    return unsub;
+  }, []);
 
   const activeDevice = useMemo(
     () => devices.find((d) => d.alsaId === signalPath?.activeDeviceId) ?? null,
@@ -49,7 +59,7 @@ export const SpatialStudioView: React.FC = () => {
   );
 
   const eac3Addon = useMemo(
-    () => addons.find((a) => a.id === 'eac3-joc-bridge') ?? null,
+    () => addons.find((a) => a.id === 'eac3-joc-atmos') ?? null,
     [addons]
   );
 
@@ -87,26 +97,18 @@ export const SpatialStudioView: React.FC = () => {
     }
   };
 
-  const handleCustomSofaFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const cleanName = file.name.replace(/\.sofa$/i, '');
-    void handleUpdateConfig({
+  const handlePickCustomSofaFile = async () => {
+    if (isBitPerfect) return;
+    const pickedPath = await audioBridge.pickSofaFile();
+    if (!pickedPath) return;
+    const fileName = pickedPath.split(/[/\\]/).pop() || 'custom.sofa';
+    const cleanName = fileName.replace(/\.sofa$/i, '');
+    await handleUpdateConfig({
       ...spatialConfig,
       sofaProfileName: `Custom: ${cleanName}`,
-      sofaFilePath: `/home/user/.local/share/aurahifi/sofa/${file.name}`,
+      sofaFilePath: pickedPath,
     });
-    setCustomSofaNotice(`Loaded custom SOFA HRIR: ${file.name}`);
-    setShowCustomSofaImport(false);
-  };
-
-  const handleLoadSampleCustomSofa = () => {
-    void handleUpdateConfig({
-      ...spatialConfig,
-      sofaProfileName: 'Custom: Neumann KU100 Studio',
-      sofaFilePath: '/home/user/.local/share/aurahifi/sofa/neumann_ku100_48k.sofa',
-    });
-    setCustomSofaNotice('Loaded custom SOFA HRIR: neumann_ku100_48k.sofa');
+    setCustomSofaNotice(`Loaded custom SOFA HRIR: ${fileName}`);
     setShowCustomSofaImport(false);
   };
 
@@ -411,28 +413,20 @@ export const SpatialStudioView: React.FC = () => {
 
                 {showCustomSofaImport && (
                   <div className="mt-3 rounded-[8px] border border-[#38BDF8]/35 bg-[#14181F] p-3">
-                    <label
-                      htmlFor="custom-sofa-file-input"
-                      className="block text-xs font-medium text-[#F2F4F8]"
-                    >
-                      Select Custom .sofa HRIR File
-                    </label>
-                    <input
-                      id="custom-sofa-file-input"
-                      type="file"
-                      accept=".sofa"
-                      disabled={isBitPerfect}
-                      onChange={handleCustomSofaFileChange}
-                      className="mt-1.5 block w-full text-xs text-[#9AA4B2] file:mr-2 file:rounded-[6px] file:border file:border-[#2B3342] file:bg-[#1C222D] file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-[#F2F4F8]"
-                    />
+                    <div className="text-xs font-medium text-[#F2F4F8]">
+                      Import Custom .sofa HRIR File
+                    </div>
+                    <p className="mt-1 text-[11px] text-[#9AA4B2]">
+                      Choose a local AES69-2015 <code className="text-[#38BDF8]">.sofa</code> file via the native file dialog.
+                    </p>
                     <button
                       type="button"
                       disabled={isBitPerfect}
-                      onClick={handleLoadSampleCustomSofa}
+                      onClick={() => void handlePickCustomSofaFile()}
                       className="mt-2.5 inline-flex items-center gap-1.5 rounded-[7px] border border-[#38BDF8]/40 bg-[#38BDF8]/10 px-2.5 py-1.5 text-[11px] font-medium text-[#38BDF8] hover:bg-[#38BDF8]/20"
                     >
                       <Upload className="h-3 w-3" />
-                      Load Studio Sample (Neumann KU100)
+                      Browse .sofa File…
                     </button>
                   </div>
                 )}
@@ -474,7 +468,10 @@ export const SpatialStudioView: React.FC = () => {
 
               <div className="inline-flex items-center gap-1.5 mono-telemetry text-[11px] text-[#9AA4B2]">
                 <Cpu className="h-3.5 w-3.5 text-[#38BDF8]" />
-                <span>DSP Load: 1.8% · 0 Xruns</span>
+                <span>
+                  {isBitPerfect ? 'DSP Bypassed' : `Buffer: ${Math.round(liveBufferFillPct)}%`} ·{' '}
+                  {liveXruns} Xruns
+                </span>
               </div>
             </div>
           </section>

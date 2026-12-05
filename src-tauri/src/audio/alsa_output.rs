@@ -22,11 +22,13 @@ use audio_thread_priority::promote_current_thread_to_real_time;
 use rtrb::{Consumer, Producer, RingBuffer};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::units::Time;
 
-use crate::models::DsdCapability;
+use crate::models::{AudioMode, DsdCapability, SpatialConfig, TelemetryFrame};
+use crate::spatial::SpatialDspPipeline;
 
 /// Transport format negotiated for an ALSA hardware stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,9 +189,21 @@ pub struct RtAudioControl {
     pub stop_requested: AtomicBool,
     pub unplug_halted: AtomicBool,
     pub volume_locked_zero_db: AtomicBool,
+    pub volume_normalized_bits: AtomicU32,
+    pub is_muted: AtomicBool,
     pub active_sample_rate: AtomicU32,
     pub frames_written: AtomicU64,
     pub xrun_count: AtomicU32,
+    pub seek_requested: AtomicBool,
+    pub seek_target_ms: AtomicU64,
+    pub cue_start_ms: AtomicU64,
+    pub cue_end_ms: AtomicU64,
+    pub stream_eof: AtomicBool,
+    pub rms_l_bits: AtomicU32,
+    pub rms_r_bits: AtomicU32,
+    pub peak_l_bits: AtomicU32,
+    pub peak_r_bits: AtomicU32,
+    pub fft_bands_bits: [AtomicU32; 48],
 }
 
 impl RtAudioControl {
@@ -199,9 +213,21 @@ impl RtAudioControl {
             stop_requested: AtomicBool::new(false),
             unplug_halted: AtomicBool::new(false),
             volume_locked_zero_db: AtomicBool::new(true),
+            volume_normalized_bits: AtomicU32::new(1.0_f32.to_bits()),
+            is_muted: AtomicBool::new(false),
             active_sample_rate: AtomicU32::new(48_000),
             frames_written: AtomicU64::new(0),
             xrun_count: AtomicU32::new(0),
+            seek_requested: AtomicBool::new(false),
+            seek_target_ms: AtomicU64::new(0),
+            cue_start_ms: AtomicU64::new(0),
+            cue_end_ms: AtomicU64::new(0),
+            stream_eof: AtomicBool::new(false),
+            rms_l_bits: AtomicU32::new((-60.0_f32).to_bits()),
+            rms_r_bits: AtomicU32::new((-60.0_f32).to_bits()),
+            peak_l_bits: AtomicU32::new((-60.0_f32).to_bits()),
+            peak_r_bits: AtomicU32::new((-60.0_f32).to_bits()),
+            fft_bands_bits: std::array::from_fn(|_| AtomicU32::new(0.02_f32.to_bits())),
         }
     }
 }
@@ -215,6 +241,9 @@ impl Default for RtAudioControl {
 struct ActiveStream {
     alsa_id: String,
     format: StreamFormat,
+    active_track_path: Option<String>,
+    cue_start_ms: Option<u64>,
+    cue_end_ms: Option<u64>,
     rt_worker: JoinHandle<()>,
     feeder_worker: JoinHandle<()>,
 }
@@ -222,6 +251,7 @@ struct ActiveStream {
 /// Real-time ALSA exclusive output handle managed by `AppState`.
 pub struct AlsaOutputEngine {
     pub control: Arc<RtAudioControl>,
+    pub dsp_pipeline: Arc<Mutex<SpatialDspPipeline>>,
     active_stream: Mutex<Option<ActiveStream>>,
 }
 
@@ -229,7 +259,42 @@ impl AlsaOutputEngine {
     pub fn new() -> Self {
         Self {
             control: Arc::new(RtAudioControl::new()),
+            dsp_pipeline: Arc::new(Mutex::new(SpatialDspPipeline::new(48_000))),
             active_stream: Mutex::new(None),
+        }
+    }
+
+    pub fn set_software_volume(&self, volume_normalized: f32, is_muted: bool) {
+        self.control.volume_normalized_bits.store(
+            volume_normalized.clamp(0.0, 1.0).to_bits(),
+            Ordering::Release,
+        );
+        self.control.is_muted.store(is_muted, Ordering::Release);
+    }
+
+    pub fn sync_dsp_mode(&self, mode: AudioMode, sample_rate_hz: u32) {
+        if let Ok(mut dsp) = self.dsp_pipeline.lock() {
+            dsp.set_sample_rate(sample_rate_hz);
+            let _ = dsp.switcher.request_mode_switch(mode, sample_rate_hz);
+        }
+    }
+
+    pub fn sync_dsp_config(
+        &self,
+        cfg: &SpatialConfig,
+        sample_rate_hz: u32,
+        replay_gain_db: f64,
+        true_peak_dbtp: f64,
+    ) {
+        if let Ok(mut dsp) = self.dsp_pipeline.lock() {
+            dsp.set_sample_rate(sample_rate_hz);
+            let _ = dsp.apply_config(cfg, replay_gain_db, true_peak_dbtp);
+        }
+    }
+
+    pub fn clear_dsp_on_seek(&self) {
+        if let Ok(mut dsp) = self.dsp_pipeline.lock() {
+            dsp.clear_on_seek();
         }
     }
 
@@ -260,17 +325,113 @@ impl AlsaOutputEngine {
             .store(locked, Ordering::Release);
     }
 
-    /// Checks if a stream is already active for the specified ALSA device and format.
-    pub fn is_stream_open_for(&self, alsa_id: &str, format: StreamFormat) -> bool {
+    /// Checks if a stream is already active for the specified ALSA device, format, and track.
+    pub fn is_stream_open_for(
+        &self,
+        alsa_id: &str,
+        format: StreamFormat,
+        track_path: Option<&str>,
+        cue_start_ms: Option<u64>,
+        cue_end_ms: Option<u64>,
+    ) -> bool {
         if let Ok(guard) = self.active_stream.lock() {
             if let Some(ref s) = *guard {
                 return s.alsa_id == alsa_id
                     && s.format == format
+                    && s.active_track_path.as_deref() == track_path
+                    && s.cue_start_ms == cue_start_ms
+                    && s.cue_end_ms == cue_end_ms
                     && !self.control.stop_requested.load(Ordering::Acquire)
-                    && !self.control.unplug_halted.load(Ordering::Acquire);
+                    && !self.control.unplug_halted.load(Ordering::Acquire)
+                    && !self.control.stream_eof.load(Ordering::Acquire);
             }
         }
         false
+    }
+
+    /// Requests a non-blocking seek to `absolute_ms` in the active audio feeder.
+    pub fn seek(&self, absolute_ms: u64) {
+        self.control
+            .seek_target_ms
+            .store(absolute_ms, Ordering::Release);
+        self.control.seek_requested.store(true, Ordering::Release);
+        self.control.stream_eof.store(false, Ordering::Release);
+    }
+
+    /// Reads the latest lock-free telemetry snapshot from `RtAudioControl`.
+    pub fn read_live_telemetry(
+        &self,
+        sample_rate_hz: u32,
+        bit_depth: u16,
+        fallback_pos_ms: u64,
+        playing: bool,
+    ) -> TelemetryFrame {
+        let active_sr = self.control.active_sample_rate.load(Ordering::Acquire);
+        let frames = self.control.frames_written.load(Ordering::Acquire);
+        let pos_ms = if frames > 0 && active_sr > 0 {
+            (frames.saturating_mul(1000)) / (active_sr as u64)
+        } else {
+            fallback_pos_ms
+        };
+
+        let fft_bands: Vec<f32> = if playing {
+            self.control
+                .fft_bands_bits
+                .iter()
+                .map(|b| f32::from_bits(b.load(Ordering::Relaxed)).clamp(0.02, 1.0))
+                .collect()
+        } else {
+            vec![0.02; 48]
+        };
+
+        let rms_l_db = if playing {
+            f32::from_bits(self.control.rms_l_bits.load(Ordering::Relaxed))
+        } else {
+            -60.0
+        };
+        let rms_r_db = if playing {
+            f32::from_bits(self.control.rms_r_bits.load(Ordering::Relaxed))
+        } else {
+            -60.0
+        };
+        let peak_l_db = if playing {
+            f32::from_bits(self.control.peak_l_bits.load(Ordering::Relaxed))
+        } else {
+            -60.0
+        };
+        let peak_r_db = if playing {
+            f32::from_bits(self.control.peak_r_bits.load(Ordering::Relaxed))
+        } else {
+            -60.0
+        };
+
+        let true_peak_dbtp = peak_l_db.max(peak_r_db);
+        let momentary_lufs = if playing {
+            ((rms_l_db + rms_r_db) * 0.5).clamp(-60.0, 0.0)
+        } else {
+            -60.0
+        };
+
+        TelemetryFrame {
+            timestamp_ms: crate::state::now_ms(),
+            fft_bands,
+            left_rms_db: rms_l_db,
+            right_rms_db: rms_r_db,
+            left_peak_db: peak_l_db,
+            right_peak_db: peak_r_db,
+            true_peak_dbtp,
+            integrated_lufs: momentary_lufs,
+            momentary_lufs,
+            position_ms: pos_ms,
+            sample_rate_hz: if active_sr > 0 && playing {
+                active_sr
+            } else {
+                sample_rate_hz
+            },
+            bit_depth,
+            buffer_fill_pct: if playing { 96.0 } else { 0.0 },
+            xruns: self.control.xrun_count.load(Ordering::Relaxed),
+        }
     }
 
     /// Opens an exclusive ALSA hardware device and starts the zero-allocation RT write thread
@@ -283,10 +444,74 @@ impl AlsaOutputEngine {
         ring_capacity_samples: usize,
         track_path: Option<String>,
     ) -> Result<(), String> {
+        self.open_stream_with_segment(
+            alsa_id,
+            format,
+            bit_perfect_exclusive,
+            ring_capacity_samples,
+            track_path,
+            None,
+            None,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_stream_with_segment(
+        &self,
+        alsa_id: &str,
+        format: StreamFormat,
+        bit_perfect_exclusive: bool,
+        ring_capacity_samples: usize,
+        track_path: Option<String>,
+        cue_start_ms: Option<u64>,
+        cue_end_ms: Option<u64>,
+        start_position_ms: u64,
+    ) -> Result<(), String> {
         validate_exclusive_alsa_id(alsa_id, bit_perfect_exclusive)?;
 
-        if self.is_stream_open_for(alsa_id, format) {
+        if self.is_stream_open_for(
+            alsa_id,
+            format,
+            track_path.as_deref(),
+            cue_start_ms,
+            cue_end_ms,
+        ) {
             return Ok(());
+        }
+
+        // Validate that the audio file exists and can be decoded before opening hardware
+        if let Some(ref path_str) = track_path {
+            let p = Path::new(path_str);
+            if !p.exists() {
+                return Err(format!("Audio file not found: '{path_str}'"));
+            }
+            let file = std::fs::File::open(p)
+                .map_err(|e| format!("Failed to open audio file '{path_str}': {e}"))?;
+            let mss = MediaSourceStream::new(Box::new(file), Default::default());
+            let mut hint = Hint::new();
+            if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                hint.with_extension(ext);
+            }
+            let probe = symphonia::default::get_probe()
+                .probe(
+                    &hint,
+                    mss,
+                    FormatOptions::default(),
+                    MetadataOptions::default(),
+                )
+                .map_err(|e| format!("Unsupported or corrupt audio container '{path_str}': {e}"))?;
+            let track = probe
+                .default_track(TrackType::Audio)
+                .ok_or_else(|| format!("No audio stream found in '{path_str}'"))?;
+            let codec_params = track
+                .codec_params
+                .as_ref()
+                .and_then(|cp| cp.audio())
+                .ok_or_else(|| format!("Missing audio codec parameters in '{path_str}'"))?;
+            symphonia::default::get_codecs()
+                .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
+                .map_err(|e| format!("Unsupported audio codec in '{path_str}': {e}"))?;
         }
 
         self.stop_stream();
@@ -325,8 +550,27 @@ impl AlsaOutputEngine {
             .map_err(|e| format!("ALSA pcm.prepare() failed: {e}"))?;
 
         let (producer, consumer) = RingBuffer::<i32>::new(ring_capacity_samples.max(4096));
+        let cue_start = cue_start_ms.unwrap_or(0);
+        let cue_end = cue_end_ms.unwrap_or(0);
+        let initial_abs_ms = cue_start.saturating_add(start_position_ms);
+
         self.control.stop_requested.store(false, Ordering::Release);
         self.control.unplug_halted.store(false, Ordering::Release);
+        self.control.stream_eof.store(false, Ordering::Release);
+        self.control
+            .cue_start_ms
+            .store(cue_start, Ordering::Release);
+        self.control.cue_end_ms.store(cue_end, Ordering::Release);
+        self.control
+            .seek_target_ms
+            .store(initial_abs_ms, Ordering::Release);
+        self.control
+            .seek_requested
+            .store(initial_abs_ms > 0, Ordering::Release);
+        self.control.frames_written.store(
+            (start_position_ms.saturating_mul(rate as u64)) / 1000,
+            Ordering::Release,
+        );
         self.control
             .active_sample_rate
             .store(rate, Ordering::Release);
@@ -335,17 +579,20 @@ impl AlsaOutputEngine {
         let rt_handle = thread::Builder::new()
             .name("aurahifi-alsa-rt".into())
             .spawn(move || {
-                run_rt_alsa_loop(pcm, consumer, control_rt, rate, channels as usize);
+                run_rt_alsa_loop(pcm, consumer, control_rt, rate, channels as usize, alsa_fmt);
             })
             .map_err(|e| format!("Failed to spawn RT ALSA thread: {e}"))?;
 
         let control_feeder = self.control.clone();
+        let dsp_feeder = self.dsp_pipeline.clone();
+        let track_path_for_stream = track_path.clone();
         let feeder_handle = thread::Builder::new()
             .name("aurahifi-feeder".into())
             .spawn(move || {
                 run_feeder_loop(
                     producer,
                     control_feeder,
+                    dsp_feeder,
                     rate,
                     channels as usize,
                     track_path,
@@ -357,6 +604,9 @@ impl AlsaOutputEngine {
             *guard = Some(ActiveStream {
                 alsa_id: alsa_id.to_string(),
                 format,
+                active_track_path: track_path_for_stream,
+                cue_start_ms,
+                cue_end_ms,
                 rt_worker: rt_handle,
                 feeder_worker: feeder_handle,
             });
@@ -386,16 +636,99 @@ impl Drop for AlsaOutputEngine {
     }
 }
 
-/// Dedicated audio feeder thread that reads audio files via Symphonia or generates
-/// high-precision synthetic reference tone for seamless, instant playback on DAC.
+/// Computes RMS/Peak dBFS and 48-band energy spectrum from interleaved i32 PCM samples
+/// and updates `RtAudioControl` atomically with zero heap allocations.
+fn update_live_telemetry_from_i32(
+    control: &RtAudioControl,
+    samples: &[i32],
+    channels: usize,
+    sample_rate_hz: u32,
+) {
+    if samples.is_empty() || channels == 0 {
+        return;
+    }
+
+    let scale = 1.0_f32 / 2_147_483_648.0_f32;
+    let frames = samples.len() / channels;
+    if frames == 0 {
+        return;
+    }
+
+    let mut sum_sq_l = 0.0_f64;
+    let mut sum_sq_r = 0.0_f64;
+    let mut peak_l = 0.0_f32;
+    let mut peak_r = 0.0_f32;
+
+    for f in 0..frames {
+        let l = (samples[f * channels] as f32) * scale;
+        let r = if channels >= 2 {
+            (samples[f * channels + 1] as f32) * scale
+        } else {
+            l
+        };
+        sum_sq_l += (l as f64) * (l as f64);
+        sum_sq_r += (r as f64) * (r as f64);
+        peak_l = peak_l.max(l.abs());
+        peak_r = peak_r.max(r.abs());
+    }
+
+    let rms_l = ((sum_sq_l / frames as f64).sqrt() as f32).max(1e-6);
+    let rms_r = ((sum_sq_r / frames as f64).sqrt() as f32).max(1e-6);
+    let rms_l_db = (20.0 * rms_l.log10()).clamp(-60.0, 0.0);
+    let rms_r_db = (20.0 * rms_r.log10()).clamp(-60.0, 0.0);
+    let peak_l_db = (20.0 * peak_l.max(1e-6).log10()).clamp(-60.0, 0.0);
+    let peak_r_db = (20.0 * peak_r.max(1e-6).log10()).clamp(-60.0, 0.0);
+
+    control
+        .rms_l_bits
+        .store(rms_l_db.to_bits(), Ordering::Relaxed);
+    control
+        .rms_r_bits
+        .store(rms_r_db.to_bits(), Ordering::Relaxed);
+    control
+        .peak_l_bits
+        .store(peak_l_db.to_bits(), Ordering::Relaxed);
+    control
+        .peak_r_bits
+        .store(peak_r_db.to_bits(), Ordering::Relaxed);
+
+    // Lightweight 48-band log-spaced Goertzel spectrum over up to 128 frames
+    let n = frames.min(128);
+    let sr = sample_rate_hz.max(8_000) as f32;
+    for (band_idx, slot) in control.fft_bands_bits.iter().enumerate() {
+        let t = band_idx as f32 / 47.0;
+        let freq = 30.0 * (20_000.0_f32 / 30.0).powf(t);
+        let omega = 2.0 * std::f32::consts::PI * (freq / sr).min(0.49);
+        let coeff = 2.0 * omega.cos();
+        let mut s_prev = 0.0_f32;
+        let mut s_prev2 = 0.0_f32;
+        for f in 0..n {
+            let x = (samples[f * channels] as f32) * scale;
+            let s = x + coeff * s_prev - s_prev2;
+            s_prev2 = s_prev;
+            s_prev = s;
+        }
+        let power = (s_prev * s_prev + s_prev2 * s_prev2 - coeff * s_prev * s_prev2).max(0.0);
+        let mag = (power.sqrt() / (n as f32 * 0.5)).clamp(0.02, 0.98);
+        slot.store(mag.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Dedicated audio feeder thread that decodes audio files via Symphonia,
+/// optionally runs `SpatialDspPipeline` + software volume when not Bit-Perfect,
+/// and pushes interleaved `i32` samples into the lock-free ring buffer.
 fn run_feeder_loop(
     mut producer: Producer<i32>,
     control: Arc<RtAudioControl>,
+    dsp_pipeline: Arc<Mutex<SpatialDspPipeline>>,
     sample_rate_hz: u32,
     channels: usize,
     track_path: Option<String>,
 ) {
     let mut file_decoded = false;
+    let cue_start_ms = control.cue_start_ms.load(Ordering::Acquire);
+    let cue_end_ms = control.cue_end_ms.load(Ordering::Acquire);
+    let mut f32_scratch: Vec<f32> = Vec::new();
 
     if let Some(ref path_str) = track_path {
         let path = Path::new(path_str);
@@ -413,18 +746,69 @@ fn run_feeder_loop(
                     MetadataOptions::default(),
                 ) {
                     if let Some(track) = format.default_track(TrackType::Audio) {
+                        let symphonia_track_id = track.id;
                         if let Some(codec_params) =
                             track.codec_params.as_ref().and_then(|p| p.audio())
                         {
+                            let file_sr = codec_params.sample_rate.unwrap_or(sample_rate_hz).max(1);
+                            let file_ch = codec_params
+                                .channels
+                                .as_ref()
+                                .map(|c| c.count())
+                                .unwrap_or(channels)
+                                .max(1);
+
                             if let Ok(mut decoder) = symphonia::default::get_codecs()
                                 .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
                             {
                                 file_decoded = true;
                                 let mut pcm_samples = Vec::new();
+                                let mut current_file_frame: u64 = 0;
+                                let cue_end_frame: u64 = if cue_end_ms > 0 {
+                                    (cue_end_ms.saturating_mul(file_sr as u64)) / 1000
+                                } else {
+                                    u64::MAX
+                                };
 
                                 while !control.stop_requested.load(Ordering::Acquire)
                                     && !control.unplug_halted.load(Ordering::Acquire)
                                 {
+                                    if control.seek_requested.swap(false, Ordering::AcqRel) {
+                                        let target_ms =
+                                            control.seek_target_ms.load(Ordering::Acquire);
+                                        let seek_time = Time::try_new(
+                                            (target_ms / 1000) as i64,
+                                            ((target_ms % 1000) as u32) * 1_000_000,
+                                        )
+                                        .unwrap_or_default();
+                                        if format
+                                            .seek(
+                                                SeekMode::Accurate,
+                                                SeekTo::Time {
+                                                    time: seek_time,
+                                                    track_id: Some(symphonia_track_id),
+                                                },
+                                            )
+                                            .is_ok()
+                                        {
+                                            decoder.reset();
+                                            current_file_frame =
+                                                (target_ms.saturating_mul(file_sr as u64)) / 1000;
+                                            let rel_ms = target_ms.saturating_sub(cue_start_ms);
+                                            control.frames_written.store(
+                                                (rel_ms.saturating_mul(sample_rate_hz as u64))
+                                                    / 1000,
+                                                Ordering::Release,
+                                            );
+                                        }
+                                    }
+
+                                    if current_file_frame >= cue_end_frame {
+                                        control.stream_eof.store(true, Ordering::Release);
+                                        control.playing.store(false, Ordering::Release);
+                                        break;
+                                    }
+
                                     if !control.playing.load(Ordering::Acquire) {
                                         thread::sleep(Duration::from_millis(10));
                                         continue;
@@ -432,10 +816,74 @@ fn run_feeder_loop(
 
                                     match format.next_packet() {
                                         Ok(Some(packet)) => {
+                                            if packet.track_id != symphonia_track_id {
+                                                continue;
+                                            }
                                             if let Ok(decoded) = decoder.decode(&packet) {
                                                 pcm_samples.clear();
                                                 decoded.copy_to_vec_interleaved::<i32>(
                                                     &mut pcm_samples,
+                                                );
+                                                let pkt_frames =
+                                                    (pcm_samples.len() / file_ch) as u64;
+                                                current_file_frame =
+                                                    current_file_frame.saturating_add(pkt_frames);
+
+                                                // Apply Spatial DSP & software volume unless Bit-Perfect 0.0 dB locked
+                                                let vol_locked = control
+                                                    .volume_locked_zero_db
+                                                    .load(Ordering::Acquire);
+                                                let is_spatial_or_transitioning = dsp_pipeline
+                                                    .lock()
+                                                    .map(|dsp| {
+                                                        dsp.switcher.target_mode()
+                                                            == AudioMode::Spatial
+                                                            || dsp.switcher.is_transitioning()
+                                                    })
+                                                    .unwrap_or(false);
+
+                                                if !vol_locked || is_spatial_or_transitioning {
+                                                    let inv = 1.0_f32 / 2_147_483_648.0_f32;
+                                                    f32_scratch.clear();
+                                                    f32_scratch.extend(
+                                                        pcm_samples
+                                                            .iter()
+                                                            .map(|&s| (s as f32) * inv),
+                                                    );
+                                                    if file_ch == 2 {
+                                                        if let Ok(mut dsp) = dsp_pipeline.lock() {
+                                                            dsp.process_stereo_interleaved_f32(
+                                                                &mut f32_scratch,
+                                                            );
+                                                        }
+                                                    }
+                                                    let gain =
+                                                        if control.is_muted.load(Ordering::Acquire)
+                                                        {
+                                                            0.0_f32
+                                                        } else if vol_locked {
+                                                            1.0_f32
+                                                        } else {
+                                                            f32::from_bits(
+                                                                control
+                                                                    .volume_normalized_bits
+                                                                    .load(Ordering::Acquire),
+                                                            )
+                                                        };
+                                                    for (dst, &src) in pcm_samples
+                                                        .iter_mut()
+                                                        .zip(f32_scratch.iter())
+                                                    {
+                                                        let scaled = (src * gain).clamp(-1.0, 1.0);
+                                                        *dst = (scaled * 2_147_483_647.0) as i32;
+                                                    }
+                                                }
+
+                                                update_live_telemetry_from_i32(
+                                                    &control,
+                                                    &pcm_samples,
+                                                    file_ch,
+                                                    file_sr,
                                                 );
 
                                                 for &sample in &pcm_samples {
@@ -446,15 +894,38 @@ fn run_feeder_loop(
                                                             || control
                                                                 .unplug_halted
                                                                 .load(Ordering::Acquire)
+                                                            || control
+                                                                .seek_requested
+                                                                .load(Ordering::Acquire)
                                                         {
-                                                            return;
+                                                            break;
                                                         }
                                                         thread::sleep(Duration::from_millis(4));
+                                                    }
+                                                    if control
+                                                        .stop_requested
+                                                        .load(Ordering::Acquire)
+                                                        || control
+                                                            .unplug_halted
+                                                            .load(Ordering::Acquire)
+                                                    {
+                                                        return;
+                                                    }
+                                                    if control
+                                                        .seek_requested
+                                                        .load(Ordering::Acquire)
+                                                    {
+                                                        break;
                                                     }
                                                 }
                                             }
                                         }
-                                        Ok(None) | Err(_) => {
+                                        Ok(None) => {
+                                            control.stream_eof.store(true, Ordering::Release);
+                                            control.playing.store(false, Ordering::Release);
+                                            break;
+                                        }
+                                        Err(_) => {
                                             break;
                                         }
                                     }
@@ -468,61 +939,8 @@ fn run_feeder_loop(
     }
 
     if !file_decoded {
-        let mut phase_l: f64 = 0.0;
-        let mut phase_r: f64 = 0.0;
-        let freq_l = 440.0; // A4
-        let freq_r = 554.37; // C#5
-        let rate_f = sample_rate_hz.max(1) as f64;
-        let phase_inc_l = 2.0 * std::f64::consts::PI * freq_l / rate_f;
-        let phase_inc_r = 2.0 * std::f64::consts::PI * freq_r / rate_f;
-
-        let mut sample_index: u64 = 0;
-
-        while !control.stop_requested.load(Ordering::Acquire)
-            && !control.unplug_halted.load(Ordering::Acquire)
-        {
-            if !control.playing.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-
-            for _ in 0..256 {
-                let envelope = (((sample_index as f64 / rate_f) * 0.5 * std::f64::consts::PI)
-                    .sin()
-                    .abs()
-                    * 0.25
-                    + 0.1) as f32;
-                sample_index = sample_index.wrapping_add(1);
-
-                let s_l = (phase_l.sin() as f32) * envelope;
-                let s_r = (phase_r.sin() as f32) * envelope;
-                phase_l = (phase_l + phase_inc_l) % (2.0 * std::f64::consts::PI);
-                phase_r = (phase_r + phase_inc_r) % (2.0 * std::f64::consts::PI);
-
-                let i32_l = (s_l * 2_147_483_647.0) as i32;
-                let i32_r = (s_r * 2_147_483_647.0) as i32;
-
-                while producer.push(i32_l).is_err() {
-                    if control.stop_requested.load(Ordering::Acquire)
-                        || control.unplug_halted.load(Ordering::Acquire)
-                    {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(4));
-                }
-
-                if channels >= 2 {
-                    while producer.push(i32_r).is_err() {
-                        if control.stop_requested.load(Ordering::Acquire)
-                            || control.unplug_halted.load(Ordering::Acquire)
-                        {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(4));
-                    }
-                }
-            }
-        }
+        control.stream_eof.store(true, Ordering::Release);
+        control.playing.store(false, Ordering::Release);
     }
 }
 
@@ -530,6 +948,24 @@ impl Default for AlsaOutputEngine {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn handle_alsa_write_err(pcm: &PCM, control: &RtAudioControl, err: alsa::Error) -> bool {
+    // ENODEV (-19) indicates USB DAC physical disconnect: safe-pause immediately.
+    if err.errno() == 19 {
+        control.unplug_halted.store(true, Ordering::Release);
+        control.playing.store(false, Ordering::Release);
+        let _ = pcm.drop();
+        return true;
+    }
+    // Attempt xrun recovery without allocating.
+    control.xrun_count.fetch_add(1, Ordering::Relaxed);
+    if pcm.try_recover(err, true).is_err() {
+        control.unplug_halted.store(true, Ordering::Release);
+        control.playing.store(false, Ordering::Release);
+        return true;
+    }
+    false
 }
 
 /// Real-time audio output loop.
@@ -541,16 +977,67 @@ fn run_rt_alsa_loop(
     control: Arc<RtAudioControl>,
     sample_rate_hz: u32,
     channels: usize,
+    alsa_fmt: Format,
 ) {
     let period_frames: usize = 512;
     if let Err(err) = promote_current_thread_to_real_time(period_frames as u32, sample_rate_hz) {
         eprintln!("[AuraHiFi][WARN] RTKit real-time promotion unavailable (non-fatal): {err:?}");
     }
 
-    // Pre-allocated period scratch buffer (zero allocations inside loop).
     let period_samples = period_frames * channels.max(1);
-    let mut period_buf = vec![0_i32; period_samples];
 
+    if alsa_fmt == Format::s16() {
+        let mut period_buf_i16 = vec![0_i16; period_samples];
+        let Ok(io) = pcm.io_i16() else {
+            control.unplug_halted.store(true, Ordering::Release);
+            control.playing.store(false, Ordering::Release);
+            return;
+        };
+
+        while !control.stop_requested.load(Ordering::Acquire) {
+            if control.unplug_halted.load(Ordering::Acquire) {
+                period_buf_i16.fill(0);
+                let _ = pcm.drop();
+                break;
+            }
+            if !control.playing.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+
+            let mut filled = 0;
+            while filled < period_samples {
+                match consumer.pop() {
+                    Ok(sample) => {
+                        period_buf_i16[filled] = (sample >> 16) as i16;
+                        filled += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if filled < period_samples {
+                period_buf_i16[filled..].fill(0);
+            }
+
+            match io.writei(&period_buf_i16) {
+                Ok(frames) => {
+                    control
+                        .frames_written
+                        .fetch_add(frames as u64, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    if handle_alsa_write_err(&pcm, &control, err) {
+                        period_buf_i16.fill(0);
+                        break;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // S32_LE / DSDU32BE / DoP path
+    let mut period_buf = vec![0_i32; period_samples];
     let Ok(io) = pcm.io_i32() else {
         control.unplug_halted.store(true, Ordering::Release);
         control.playing.store(false, Ordering::Release);
@@ -592,20 +1079,8 @@ fn run_rt_alsa_loop(
                     .fetch_add(frames as u64, Ordering::Relaxed);
             }
             Err(err) => {
-                // ENODEV (-19) indicates USB DAC physical disconnect: safe-pause immediately.
-                if err.errno() == 19 {
+                if handle_alsa_write_err(&pcm, &control, err) {
                     period_buf.fill(0);
-                    control.unplug_halted.store(true, Ordering::Release);
-                    control.playing.store(false, Ordering::Release);
-                    let _ = pcm.drop();
-                    break;
-                }
-                // Attempt xrun recovery without allocating.
-                control.xrun_count.fetch_add(1, Ordering::Relaxed);
-                if pcm.try_recover(err, true).is_err() {
-                    period_buf.fill(0);
-                    control.unplug_halted.store(true, Ordering::Release);
-                    control.playing.store(false, Ordering::Release);
                     break;
                 }
             }

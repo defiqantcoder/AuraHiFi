@@ -266,10 +266,13 @@ fn run_offline_local(
         "vector": synthetic_bliss,
         "limit": req.max_tracks * 2,
     });
-    let _ = unsafe { query_sqlite_vec(vec_query.to_string()) };
+    let vec_boosts = unsafe { query_sqlite_vec(vec_query.to_string()) }
+        .ok()
+        .map(|raw| parse_sqlite_vec_boosts(&raw))
+        .unwrap_or_default();
 
     // 3. Filter and rank available library tracks locally
-    let ranked = filter_and_rank_locally(
+    let ranked = filter_and_rank_locally_with_vec(
         available_tracks,
         bpm_min,
         bpm_max,
@@ -278,6 +281,7 @@ fn run_offline_local(
         req.format_filter.as_deref(),
         req.seed_track_id.as_deref(),
         req.max_tracks,
+        &vec_boosts,
     );
 
     Ok(SmartPlaylistResult {
@@ -372,6 +376,36 @@ fn synthesize_bliss_vector(prompt: &str) -> [f32; 6] {
     v
 }
 
+fn parse_sqlite_vec_boosts(raw: &str) -> std::collections::HashMap<String, i32> {
+    let mut boosts = std::collections::HashMap::new();
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return boosts;
+    };
+    let items = val
+        .get("results")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array());
+
+    if let Some(arr) = items {
+        for item in arr {
+            let track_id = item
+                .get("trackId")
+                .or_else(|| item.get("track_id"))
+                .and_then(|v| v.as_str());
+            if let Some(tid) = track_id {
+                let dist = item
+                    .get("distance")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 2.0);
+                let boost = ((1.0 - (dist / 2.0)) * 40.0).round() as i32;
+                boosts.insert(tid.to_string(), boost.max(0));
+            }
+        }
+    }
+    boosts
+}
+
 #[allow(clippy::too_many_arguments)]
 fn filter_and_rank_locally(
     tracks: &[TrackSummaryData],
@@ -382,6 +416,32 @@ fn filter_and_rank_locally(
     format_filter: Option<&str>,
     seed_track_id: Option<&str>,
     limit: usize,
+) -> Vec<TrackSummaryData> {
+    let empty_boosts = std::collections::HashMap::new();
+    filter_and_rank_locally_with_vec(
+        tracks,
+        bpm_min,
+        bpm_max,
+        genres,
+        min_dr,
+        format_filter,
+        seed_track_id,
+        limit,
+        &empty_boosts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_and_rank_locally_with_vec(
+    tracks: &[TrackSummaryData],
+    bpm_min: u32,
+    bpm_max: u32,
+    genres: &[String],
+    min_dr: Option<u32>,
+    format_filter: Option<&str>,
+    seed_track_id: Option<&str>,
+    limit: usize,
+    vec_boosts: &std::collections::HashMap<String, i32>,
 ) -> Vec<TrackSummaryData> {
     let base_filtered: Vec<TrackSummaryData> = tracks
         .iter()
@@ -422,8 +482,10 @@ fn filter_and_rank_locally(
     let seed_track = seed_track_id.and_then(|sid| tracks.iter().find(|t| t.id == sid));
 
     filtered.sort_by(|a, b| {
-        let score_a = score_track(a, bpm_min, bpm_max, genres, seed_track);
-        let score_b = score_track(b, bpm_min, bpm_max, genres, seed_track);
+        let score_a = score_track(a, bpm_min, bpm_max, genres, seed_track)
+            + vec_boosts.get(&a.id).copied().unwrap_or(0);
+        let score_b = score_track(b, bpm_min, bpm_max, genres, seed_track)
+            + vec_boosts.get(&b.id).copied().unwrap_or(0);
         score_b.cmp(&score_a)
     });
 

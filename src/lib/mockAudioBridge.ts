@@ -16,6 +16,7 @@ import type {
   CredentialStatus,
   DacProbeReport,
   DsdCapability,
+  EngineSettings,
   GeminiApiKeyStatus,
   HardwareEvent,
   InstalledAddon,
@@ -36,6 +37,7 @@ import type {
   TooltipExplanation,
   TrackSummary,
   TransportCommand,
+  UserPlaylist,
 } from './audioBridge';
 import {
   evaluateSignalPath,
@@ -1169,6 +1171,42 @@ export class MockAudioBridge implements AudioBridge {
         this.playback.repeatMode = next;
         break;
       }
+      case 'PlayNext': {
+        const curIdx = this.playback.queueTrackIds.indexOf(this.playback.currentTrackId);
+        const insertPos = curIdx >= 0 ? curIdx + 1 : 0;
+        this.playback.queueTrackIds.splice(insertPos, 0, cmd.trackId);
+        break;
+      }
+      case 'AddToQueue': {
+        this.playback.queueTrackIds.push(...cmd.trackIds);
+        break;
+      }
+      case 'RemoveFromQueue': {
+        if (cmd.index >= 0 && cmd.index < this.playback.queueTrackIds.length) {
+          this.playback.queueTrackIds.splice(cmd.index, 1);
+        }
+        break;
+      }
+      case 'ReorderQueue': {
+        const len = this.playback.queueTrackIds.length;
+        if (
+          cmd.fromIndex >= 0 &&
+          cmd.fromIndex < len &&
+          cmd.toIndex >= 0 &&
+          cmd.toIndex < len &&
+          cmd.fromIndex !== cmd.toIndex
+        ) {
+          const [item] = this.playback.queueTrackIds.splice(cmd.fromIndex, 1);
+          this.playback.queueTrackIds.splice(cmd.toIndex, 0, item);
+        }
+        break;
+      }
+      case 'ClearQueue': {
+        this.playback.queueTrackIds = this.playback.currentTrackId
+          ? [this.playback.currentTrackId]
+          : [];
+        break;
+      }
     }
 
     return { ...this.playback };
@@ -1600,6 +1638,84 @@ export class MockAudioBridge implements AudioBridge {
     };
   }
 
+  async pickSofaFile(): Promise<string | null> {
+    return null;
+  }
+
+  async getEngineSettings(): Promise<EngineSettings> {
+    return {
+      ringBufferMb: 128,
+      gaplessEnabled: true,
+      mpris2Enabled: true,
+      minimizeToTray: true,
+      preventSleep: true,
+    };
+  }
+
+  private mockPlaylists: UserPlaylist[] = [];
+
+  async saveEngineSettings(_settings: EngineSettings): Promise<void> {}
+
+  async listPlaylists(): Promise<UserPlaylist[]> {
+    return this.mockPlaylists.map((p) => ({ ...p, trackIds: [...p.trackIds] }));
+  }
+
+  async createPlaylist(name: string): Promise<UserPlaylist> {
+    const now = Date.now();
+    const pl: UserPlaylist = {
+      id: `pl-${now}`,
+      name,
+      trackIds: [],
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    this.mockPlaylists.unshift(pl);
+    return { ...pl };
+  }
+
+  async renamePlaylist(id: string, name: string): Promise<void> {
+    const pl = this.mockPlaylists.find((p) => p.id === id);
+    if (pl) {
+      pl.name = name;
+      pl.updatedAtMs = Date.now();
+    }
+  }
+
+  async deletePlaylist(id: string): Promise<void> {
+    this.mockPlaylists = this.mockPlaylists.filter((p) => p.id !== id);
+  }
+
+  async addTracksToPlaylist(playlistId: string, trackIds: string[]): Promise<void> {
+    const pl = this.mockPlaylists.find((p) => p.id === playlistId);
+    if (pl) {
+      pl.trackIds.push(...trackIds);
+      pl.updatedAtMs = Date.now();
+    }
+  }
+
+  async removeTrackFromPlaylist(playlistId: string, trackId: string): Promise<void> {
+    const pl = this.mockPlaylists.find((p) => p.id === playlistId);
+    if (pl) {
+      pl.trackIds = pl.trackIds.filter((id) => id !== trackId);
+      pl.updatedAtMs = Date.now();
+    }
+  }
+
+  async toggleTrackFavorite(trackId: string): Promise<boolean> {
+    const trk = this.tracks.find((t) => t.id === trackId);
+    if (!trk) return false;
+    trk.isFavorite = !trk.isFavorite;
+    return trk.isFavorite;
+  }
+
+  async recordTrackPlay(trackId: string): Promise<void> {
+    const trk = this.tracks.find((t) => t.id === trackId);
+    if (trk) {
+      trk.playCount = (trk.playCount ?? 0) + 1;
+      trk.lastPlayedAt = Date.now();
+    }
+  }
+
   async enrichTrackMetadata(
     trackId: string,
     options: MetadataEnrichRequest
@@ -1625,6 +1741,25 @@ export class MockAudioBridge implements AudioBridge {
         : 'Rate-limit override ignored by Rust host safety policy (<= 1 req/s enforced).',
       executedAtMs: Date.now(),
     };
+  }
+
+  async applyApprovedTagDiff(
+    trackId: string,
+    approvedFields: Record<string, string>
+  ): Promise<TrackSummary> {
+    const track = this.tracks.find((t) => t.id === trackId);
+    if (!track) {
+      throw new Error(`Track not found: ${trackId}`);
+    }
+    if (approvedFields.title) track.title = approvedFields.title;
+    if (approvedFields.artist) track.artist = approvedFields.artist;
+    if (approvedFields.album) track.album = approvedFields.album;
+    if (approvedFields.genre) track.genre = approvedFields.genre;
+    if (approvedFields.year) {
+      const yr = Number(approvedFields.year);
+      if (!Number.isNaN(yr)) track.year = yr;
+    }
+    return { ...track };
   }
 
   async generatePipeWireConfig(alsaId?: string, ringBufferMb = 128) {

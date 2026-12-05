@@ -1,12 +1,16 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Disc3,
   Folder,
   FolderPlus,
   FolderSearch,
+  Heart,
+  ListMusic,
   Loader2,
   Play,
+  Plus,
   Scissors,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useAudioStore } from '../store/useAudioStore';
@@ -15,7 +19,14 @@ import { formatSampleRate, formatTimecode } from '../lib/signalPathEngine';
 import type { TrackSummary } from '../lib/audioBridge';
 import { ExplainTooltip } from '../components/ui/ExplainTooltip';
 
-type LibraryTab = 'albums' | 'artists' | 'tracks' | 'hires_dsd' | 'atmos' | 'folders_cue';
+type LibraryTab =
+  | 'albums'
+  | 'artists'
+  | 'tracks'
+  | 'hires_dsd'
+  | 'atmos'
+  | 'folders_cue'
+  | 'playlists';
 type FormatFilterPill = 'all' | 'flac24' | 'dsd' | 'atmos';
 type SortOption = 'artist' | 'year_desc' | 'sample_rate_desc' | 'dr_desc';
 
@@ -25,6 +36,7 @@ interface AlbumGroup {
   year: number;
   genre: string;
   artworkTheme: TrackSummary['artworkTheme'];
+  coverArtUrl?: string;
   tracks: TrackSummary[];
   primaryFormatChip: string;
   formatTone: 'emerald' | 'cyan' | 'amber';
@@ -57,8 +69,30 @@ export function LibraryView() {
   const defaultMusicDirExists = useAudioStore((s) => s.defaultMusicDirExists);
   const defaultMusicDirPath = useAudioStore((s) => s.defaultMusicDirPath);
   const scanProgress = useAudioStore((s) => s.scanProgress);
+  const playlists = useAudioStore((s) => s.playlists);
+  const libraryInitialTab = useAudioStore((s) => s.libraryInitialTab);
+  const setLibraryInitialTab = useAudioStore((s) => s.setLibraryInitialTab);
+  const createPlaylist = useAudioStore((s) => s.createPlaylist);
+  const renamePlaylist = useAudioStore((s) => s.renamePlaylist);
+  const deletePlaylist = useAudioStore((s) => s.deletePlaylist);
+  const addTracksToPlaylist = useAudioStore((s) => s.addTracksToPlaylist);
+  const removeTrackFromPlaylist = useAudioStore((s) => s.removeTrackFromPlaylist);
+  const toggleTrackFavorite = useAudioStore((s) => s.toggleTrackFavorite);
+  const playNextTrack = useAudioStore((s) => s.playNextTrack);
+  const addToQueue = useAudioStore((s) => s.addToQueue);
 
   const [activeTab, setActiveTab] = useState<LibraryTab>('albums');
+  const [newPlaylistName, setNewPlaylistName] = useState('');
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
+  const [renamingPlaylistId, setRenamingPlaylistId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+
+  useEffect(() => {
+    if (libraryInitialTab === 'playlists') {
+      setActiveTab('playlists');
+      setLibraryInitialTab(null);
+    }
+  }, [libraryInitialTab, setLibraryInitialTab]);
   const [formatFilter, setFormatFilter] = useState<FormatFilterPill>('all');
   const [sortBy, setSortBy] = useState<SortOption>('sample_rate_desc');
   const [searchQuery, setSearchQuery] = useState('');
@@ -72,6 +106,7 @@ export function LibraryView() {
     { id: 'hires_dsd', label: 'Hi-Res & DSD' },
     { id: 'atmos', label: 'Atmos / Multichannel' },
     { id: 'folders_cue', label: 'Folders & CUE' },
+    { id: 'playlists', label: 'Playlists & Favorites' },
   ];
 
   const filterPills: { id: FormatFilterPill; label: string }[] = [
@@ -127,6 +162,7 @@ export function LibraryView() {
         year: albumTracks[0].year,
         genre: albumTracks[0].genre,
         artworkTheme: albumTracks[0].artworkTheme,
+        coverArtUrl: albumTracks.find((t) => Boolean(t.coverArtUrl))?.coverArtUrl,
         tracks: albumTracks,
         primaryFormatChip: chip,
         formatTone: tone,
@@ -381,7 +417,12 @@ export function LibraryView() {
         >
           <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#2B3342] pb-4">
             <div className="flex items-center gap-4">
-              <AlbumArtwork theme={selectedAlbum.artworkTheme} title={selectedAlbum.album} size="lg" />
+              <AlbumArtwork
+                theme={selectedAlbum.artworkTheme}
+                title={selectedAlbum.album}
+                coverArtUrl={selectedAlbum.coverArtUrl}
+                size="lg"
+              />
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="rounded-[6px] border border-[#2B3342] bg-[#0B0D10] px-2 py-0.5 mono-telemetry text-[11px] text-[#10B981]">
@@ -404,7 +445,7 @@ export function LibraryView() {
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => void playTrack(selectedAlbum.tracks[0].id)}
@@ -413,6 +454,36 @@ export function LibraryView() {
                 <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
                 Play Album
               </button>
+              <button
+                type="button"
+                onClick={() => void addToQueue(selectedAlbum.tracks.map((t) => t.id))}
+                className="rounded-full border border-[#2B3342] bg-[#0B0D10] px-3 py-1.5 text-xs font-medium text-[#9AA4B2] hover:border-[#38BDF8] hover:text-[#F2F4F8]"
+              >
+                + Queue Album
+              </button>
+              {playlists.length > 0 && (
+                <select
+                  aria-label="Add album to playlist"
+                  defaultValue=""
+                  onChange={(e) => {
+                    if (e.target.value) {
+                      void addTracksToPlaylist(
+                        e.target.value,
+                        selectedAlbum.tracks.map((t) => t.id)
+                      );
+                      e.target.value = '';
+                    }
+                  }}
+                  className="rounded-full border border-[#2B3342] bg-[#0B0D10] px-3 py-1.5 text-xs text-[#9AA4B2]"
+                >
+                  <option value="">+ Add Album to Playlist</option>
+                  {playlists.map((pl) => (
+                    <option key={pl.id} value={pl.id}>
+                      {pl.name}
+                    </option>
+                  ))}
+                </select>
+              )}
               <button
                 type="button"
                 onClick={() => setSelectedAlbumKey(null)}
@@ -452,7 +523,33 @@ export function LibraryView() {
                       </div>
                     </div>
                   </button>
-                  <div className="flex shrink-0 items-center gap-3 mono-telemetry text-xs text-[#9AA4B2]">
+                  <div className="flex shrink-0 items-center gap-2 mono-telemetry text-xs text-[#9AA4B2]">
+                    <button
+                      type="button"
+                      onClick={() => void toggleTrackFavorite(trk.id)}
+                      aria-label={trk.isFavorite ? 'Unfavorite track' : 'Favorite track'}
+                      className="rounded p-1 hover:text-[#F43F5E]"
+                    >
+                      <Heart
+                        className={`h-3.5 w-3.5 ${
+                          trk.isFavorite ? 'fill-[#F43F5E] text-[#F43F5E]' : ''
+                        }`}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void playNextTrack(trk.id)}
+                      className="rounded border border-[#2B3342] bg-[#0B0D10] px-1.5 py-0.5 text-[10px] hover:border-[#38BDF8] hover:text-[#F2F4F8]"
+                    >
+                      Play Next
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void addToQueue([trk.id])}
+                      className="rounded border border-[#2B3342] bg-[#0B0D10] px-1.5 py-0.5 text-[10px] hover:border-[#38BDF8] hover:text-[#F2F4F8]"
+                    >
+                      + Queue
+                    </button>
                     <span className="text-[#F2F4F8]">
                       {trk.isDsd
                         ? formatSampleRate(trk.sampleRateHz, true, trk.dsdRateMultiplier)
@@ -469,6 +566,272 @@ export function LibraryView() {
       )}
 
       {/* Tab Content Views */}
+      {activeTab === 'playlists' && (
+        <div className="space-y-6">
+          {/* Create Playlist Bar */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!newPlaylistName.trim()) return;
+              void createPlaylist(newPlaylistName.trim()).then((pl) => {
+                setNewPlaylistName('');
+                setSelectedPlaylistId(pl.id);
+              });
+            }}
+            className="flex flex-wrap items-center gap-2 rounded-[12px] border border-[#2B3342] bg-[#14181F] p-4"
+          >
+            <ListMusic className="h-4 w-4 text-[#38BDF8]" aria-hidden="true" />
+            <input
+              type="text"
+              value={newPlaylistName}
+              onChange={(e) => setNewPlaylistName(e.target.value)}
+              placeholder="New playlist name…"
+              className="min-w-[220px] flex-1 rounded-[8px] border border-[#2B3342] bg-[#0B0D10] px-3 py-1.5 text-xs text-[#F2F4F8] placeholder:text-[#9AA4B2]/60 focus:border-[#38BDF8] focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1.5 rounded-[8px] bg-[#10B981] px-3.5 py-1.5 text-xs font-semibold text-[#06130E] hover:bg-[#34D399]"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              Create Playlist
+            </button>
+          </form>
+
+          {/* User Playlists Grid */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+            <div className="space-y-2 rounded-[12px] border border-[#2B3342] bg-[#14181F] p-4">
+              <h2 className="font-display text-sm font-semibold text-[#F2F4F8]">
+                User Playlists ({playlists.length})
+              </h2>
+              {playlists.length === 0 ? (
+                <p className="text-xs text-[#9AA4B2]">No playlists created yet.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {playlists.map((pl) => {
+                    const isSel = selectedPlaylistId === pl.id;
+                    return (
+                      <div
+                        key={pl.id}
+                        className={`flex items-center justify-between gap-2 rounded-[8px] border p-2.5 ${
+                          isSel
+                            ? 'border-[#38BDF8] bg-[#1C222D]'
+                            : 'border-[#2B3342] bg-[#0B0D10]'
+                        }`}
+                      >
+                        {renamingPlaylistId === pl.id ? (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              if (renameDraft.trim()) {
+                                void renamePlaylist(pl.id, renameDraft.trim());
+                              }
+                              setRenamingPlaylistId(null);
+                            }}
+                            className="flex flex-1 items-center gap-1.5"
+                          >
+                            <input
+                              type="text"
+                              value={renameDraft}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              className="w-full rounded border border-[#38BDF8] bg-[#14181F] px-2 py-0.5 text-xs text-[#F2F4F8]"
+                            />
+                            <button type="submit" className="text-[11px] text-[#10B981]">
+                              Save
+                            </button>
+                          </form>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedPlaylistId(pl.id)}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <div className="truncate text-xs font-semibold text-[#F2F4F8]">
+                              {pl.name}
+                            </div>
+                            <div className="mono-telemetry text-[10px] text-[#9AA4B2]">
+                              {pl.trackIds.length} tracks
+                            </div>
+                          </button>
+                        )}
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingPlaylistId(pl.id);
+                              setRenameDraft(pl.name);
+                            }}
+                            className="rounded px-1.5 py-0.5 text-[10px] text-[#9AA4B2] hover:text-[#F2F4F8]"
+                          >
+                            Rename
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void deletePlaylist(pl.id)}
+                            aria-label={`Delete ${pl.name}`}
+                            className="rounded p-1 text-[#9AA4B2] hover:text-[#EF4444]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-4 lg:col-span-2">
+              {selectedPlaylistId && playlists.find((p) => p.id === selectedPlaylistId) && (
+                <div className="rounded-[12px] border border-[#2B3342] bg-[#14181F] p-4">
+                  {(() => {
+                    const pl = playlists.find((p) => p.id === selectedPlaylistId)!;
+                    const plTracks = pl.trackIds
+                      .map((id) => tracks.find((t) => t.id === id))
+                      .filter((t): t is TrackSummary => Boolean(t));
+                    return (
+                      <>
+                        <div className="mb-3 flex items-center justify-between">
+                          <h3 className="font-display text-sm font-semibold text-[#F2F4F8]">
+                            {pl.name}
+                          </h3>
+                          {plTracks.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void addToQueue(plTracks.map((t) => t.id));
+                                void playTrack(plTracks[0].id);
+                              }}
+                              className="rounded-full bg-[#10B981] px-3 py-1 text-xs font-semibold text-[#06130E]"
+                            >
+                              Play Playlist
+                            </button>
+                          )}
+                        </div>
+                        {plTracks.length === 0 ? (
+                          <p className="text-xs text-[#9AA4B2]">
+                            Use &quot;+ Playlist&quot; on any track or album to add songs here.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {plTracks.map((trk, idx) => (
+                              <div
+                                key={`${trk.id}-${idx}`}
+                                className="flex items-center justify-between gap-2 rounded-[8px] border border-[#2B3342] bg-[#0B0D10] px-3 py-2"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => void playTrack(trk.id)}
+                                  className="min-w-0 flex-1 text-left"
+                                >
+                                  <div className="truncate text-xs font-medium text-[#F2F4F8]">
+                                    {trk.title}
+                                  </div>
+                                  <div className="truncate text-[11px] text-[#9AA4B2]">
+                                    {trk.artist} · {trk.album}
+                                  </div>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void removeTrackFromPlaylist(pl.id, trk.id)}
+                                  aria-label={`Remove ${trk.title} from ${pl.name}`}
+                                  className="rounded p-1 text-[#9AA4B2] hover:text-[#EF4444]"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+                </div>
+              )}
+
+              {/* Favorites */}
+              <div className="rounded-[12px] border border-[#2B3342] bg-[#14181F] p-4">
+                <h3 className="mb-2 flex items-center gap-1.5 font-display text-sm font-semibold text-[#F2F4F8]">
+                  <Heart className="h-4 w-4 fill-[#F43F5E] text-[#F43F5E]" aria-hidden="true" />
+                  Favorites ({tracks.filter((t) => t.isFavorite).length})
+                </h3>
+                {tracks.filter((t) => t.isFavorite).length === 0 ? (
+                  <p className="text-xs text-[#9AA4B2]">No favorite tracks yet.</p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {tracks
+                      .filter((t) => t.isFavorite)
+                      .map((trk) => (
+                        <div
+                          key={trk.id}
+                          className="flex items-center justify-between gap-2 rounded-[8px] border border-[#2B3342] bg-[#0B0D10] px-3 py-2"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => void playTrack(trk.id)}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <div className="truncate text-xs font-medium text-[#F2F4F8]">
+                              {trk.title}
+                            </div>
+                            <div className="truncate text-[11px] text-[#9AA4B2]">
+                              {trk.artist} · {trk.album}
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void toggleTrackFavorite(trk.id)}
+                            aria-label={`Unfavorite ${trk.title}`}
+                            className="rounded p-1 text-[#F43F5E]"
+                          >
+                            <Heart className="h-3.5 w-3.5 fill-current" />
+                          </button>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Recently Played */}
+              <div className="rounded-[12px] border border-[#2B3342] bg-[#14181F] p-4">
+                <h3 className="mb-2 font-display text-sm font-semibold text-[#F2F4F8]">
+                  Recently Played
+                </h3>
+                {tracks.filter((t) => (t.playCount ?? 0) > 0).length === 0 ? (
+                  <p className="text-xs text-[#9AA4B2]">Play a track to record listening history.</p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {tracks
+                      .filter((t) => (t.playCount ?? 0) > 0)
+                      .sort((a, b) => (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0))
+                      .slice(0, 15)
+                      .map((trk) => (
+                        <button
+                          key={trk.id}
+                          type="button"
+                          onClick={() => void playTrack(trk.id)}
+                          className="flex w-full items-center justify-between gap-2 rounded-[8px] border border-[#2B3342] bg-[#0B0D10] px-3 py-2 text-left hover:bg-[#1C222D]"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-xs font-medium text-[#F2F4F8]">
+                              {trk.title}
+                            </div>
+                            <div className="truncate text-[11px] text-[#9AA4B2]">
+                              {trk.artist} · {trk.album}
+                            </div>
+                          </div>
+                          <span className="mono-telemetry text-[10px] text-[#9AA4B2]">
+                            {trk.playCount} plays
+                          </span>
+                        </button>
+                      ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {(activeTab === 'albums' || activeTab === 'hires_dsd' || activeTab === 'atmos') && (
         <section aria-label="Album Grid">
           {albums.length === 0 ? (
@@ -501,6 +864,7 @@ export function LibraryView() {
                       <AlbumArtwork
                         theme={alb.artworkTheme}
                         title={alb.album}
+                        coverArtUrl={alb.coverArtUrl}
                         size="xl"
                         className="h-full w-full"
                       />
@@ -611,7 +975,12 @@ export function LibraryView() {
                         onClick={() => void playTrack(trk.id)}
                         className="flex items-center gap-3 text-left"
                       >
-                        <AlbumArtwork theme={trk.artworkTheme} title={trk.title} size="sm" />
+                        <AlbumArtwork
+                          theme={trk.artworkTheme}
+                          title={trk.title}
+                          coverArtUrl={trk.coverArtUrl}
+                          size="sm"
+                        />
                         <div className="min-w-0">
                           <div className={`truncate font-medium ${isPlaying ? 'text-[#10B981]' : 'text-[#F2F4F8]'}`}>
                             {trk.title}
@@ -648,7 +1017,55 @@ export function LibraryView() {
                       <span className="text-[#F2F4F8]">DR{trk.dynamicRangeDr}</span> · {trk.integratedLufs.toFixed(1)}
                     </td>
                     <td className="py-2.5 pl-2 pr-4 text-right mono-telemetry text-xs text-[#F2F4F8] whitespace-nowrap">
-                      {formatTimecode(trk.durationMs)}
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void toggleTrackFavorite(trk.id)}
+                          aria-label={trk.isFavorite ? 'Unfavorite' : 'Favorite'}
+                          className="rounded p-1 text-[#9AA4B2] hover:text-[#F43F5E]"
+                        >
+                          <Heart
+                            className={`h-3.5 w-3.5 ${
+                              trk.isFavorite ? 'fill-[#F43F5E] text-[#F43F5E]' : ''
+                            }`}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void playNextTrack(trk.id)}
+                          className="rounded border border-[#2B3342] bg-[#0B0D10] px-1.5 py-0.5 text-[10px] text-[#9AA4B2] hover:border-[#38BDF8] hover:text-[#F2F4F8]"
+                        >
+                          Next
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void addToQueue([trk.id])}
+                          className="rounded border border-[#2B3342] bg-[#0B0D10] px-1.5 py-0.5 text-[10px] text-[#9AA4B2] hover:border-[#38BDF8] hover:text-[#F2F4F8]"
+                        >
+                          +Q
+                        </button>
+                        {playlists.length > 0 && (
+                          <select
+                            aria-label={`Add ${trk.title} to playlist`}
+                            defaultValue=""
+                            onChange={(e) => {
+                              if (e.target.value) {
+                                void addTracksToPlaylist(e.target.value, [trk.id]);
+                                e.target.value = '';
+                              }
+                            }}
+                            className="rounded border border-[#2B3342] bg-[#0B0D10] px-1 py-0.5 text-[10px] text-[#9AA4B2]"
+                          >
+                            <option value="">+PL</option>
+                            {playlists.map((pl) => (
+                              <option key={pl.id} value={pl.id}>
+                                {pl.name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <span className="ml-1">{formatTimecode(trk.durationMs)}</span>
+                      </div>
                     </td>
                   </tr>
                 );

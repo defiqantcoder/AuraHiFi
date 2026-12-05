@@ -1,12 +1,19 @@
 //! Multi-threaded audio folder scanner, lofty tag extractor, CUE sheet splitter, and loudness estimator.
 
 use crate::models::{ScanProgressEvent, TrackSummary};
-use lofty::file::{AudioFile, TaggedFileExt};
+use crate::spatial::replaygain_ebur128::EbuR128LoudnessScanner;
+use lofty::file::{AudioFile, TaggedFile, TaggedFileExt};
+use lofty::picture::{MimeType, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::Accessor;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
 
 const SUPPORTED_EXTS: &[&str] = &[
     "flac", "wav", "m4a", "alac", "mp3", "ogg", "opus", "wv", "ape", "dsf", "dff", "thd", "truehd",
@@ -23,6 +30,7 @@ pub fn scan_folder<F>(
     folder_path: &Path,
     folder_id: &str,
     job_id: &str,
+    art_cache_dir: Option<&Path>,
     mut on_progress: F,
 ) -> (Vec<TrackSummary>, ScannerStats)
 where
@@ -71,7 +79,12 @@ where
     for cue_path in &cue_files {
         stats.files_scanned += 1;
 
-        if let Ok(cue_tracks) = parse_cue_sheet(cue_path, folder_id, &mut cue_referenced_audio) {
+        if let Ok(cue_tracks) = parse_cue_sheet(
+            cue_path,
+            folder_id,
+            art_cache_dir,
+            &mut cue_referenced_audio,
+        ) {
             if !cue_tracks.is_empty() {
                 stats.cue_sheets_split += 1;
                 stats.tracks_added += cue_tracks.len();
@@ -102,7 +115,7 @@ where
             continue;
         }
 
-        if let Some(track) = extract_audio_metadata(audio_path, folder_id) {
+        if let Some(track) = extract_audio_metadata(audio_path, folder_id, art_cache_dir) {
             stats.tracks_added += 1;
             tracks.push(track);
         }
@@ -154,7 +167,103 @@ fn collect_files(dir: &Path, audio_files: &mut Vec<PathBuf>, cue_files: &mut Vec
     }
 }
 
-pub fn extract_audio_metadata(path: &Path, _folder_id: &str) -> Option<TrackSummary> {
+fn resolve_cover_art(
+    audio_path: &Path,
+    tagged_file: Option<&TaggedFile>,
+    art_cache_dir: Option<&Path>,
+    album_artist: &str,
+    album: &str,
+) -> Option<String> {
+    let cache_dir = art_cache_dir?;
+    let _ = std::fs::create_dir_all(cache_dir);
+
+    let key_source = if album != "Unknown Album" {
+        format!("{}::{}", album_artist, album)
+    } else {
+        audio_path.to_string_lossy().to_string()
+    };
+    let art_hash = crate::state::hash_path(&key_source);
+
+    // 1. Embedded cover art via lofty (CoverFront preferred, else first picture)
+    if let Some(tf) = tagged_file {
+        if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
+            let pictures = tag.pictures();
+            if let Some(pic) = pictures
+                .iter()
+                .find(|p| p.pic_type() == PictureType::CoverFront)
+                .or_else(|| pictures.first())
+            {
+                let ext = match pic.mime_type() {
+                    Some(MimeType::Png) => "png",
+                    Some(MimeType::Gif) => "gif",
+                    Some(MimeType::Bmp) => "bmp",
+                    Some(MimeType::Tiff) => "tiff",
+                    _ => "jpg",
+                };
+                let dest = cache_dir.join(format!("{art_hash}.{ext}"));
+                if !dest.exists() {
+                    let _ = std::fs::write(&dest, pic.data());
+                }
+                if dest.exists() {
+                    return Some(dest.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+
+    // 2. Local folder art fallback (cover.jpg, cover.png, folder.jpg, front.jpg)
+    let parent = audio_path.parent()?;
+    let candidates = ["cover.jpg", "cover.png", "folder.jpg", "front.jpg"];
+    let mut matched_file: Option<PathBuf> = None;
+
+    for name in &candidates {
+        let p = parent.join(name);
+        if p.is_file() {
+            matched_file = Some(p);
+            break;
+        }
+    }
+
+    if matched_file.is_none() {
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                        let lower = fname.to_lowercase();
+                        if candidates.contains(&lower.as_str()) {
+                            matched_file = Some(p);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(src) = matched_file {
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase())
+            .unwrap_or_else(|| "jpg".to_string());
+        let dest = cache_dir.join(format!("{art_hash}.{ext}"));
+        if !dest.exists() {
+            let _ = std::fs::copy(&src, &dest);
+        }
+        if dest.exists() {
+            return Some(dest.to_string_lossy().to_string());
+        }
+    }
+
+    None
+}
+
+pub fn extract_audio_metadata(
+    path: &Path,
+    _folder_id: &str,
+    art_cache_dir: Option<&Path>,
+) -> Option<TrackSummary> {
     let tagged_file = Probe::open(path).ok()?.read().ok()?;
     let properties = tagged_file.properties();
     let duration_ms = properties.duration().as_millis() as u64;
@@ -240,7 +349,27 @@ pub fn extract_audio_metadata(path: &Path, _folder_id: &str) -> Option<TrackSumm
         crate::state::hash_path(path.to_str().unwrap_or_default())
     );
 
-    let waveform_peaks = generate_mock_peaks(&id, 48);
+    let waveform_peaks: Vec<f32>;
+    let integrated_lufs: f64;
+    let true_peak_dbtp: f64;
+    let replay_gain_track_db: f64;
+    let dynamic_range_dr: u32;
+
+    if let Some(analysis) = analyze_audio_loudness_and_peaks(path, None, None, 48) {
+        integrated_lufs = analysis.integrated_lufs;
+        true_peak_dbtp = analysis.true_peak_dbtp;
+        replay_gain_track_db = analysis.replay_gain_track_db;
+        dynamic_range_dr = analysis.dynamic_range_dr;
+        waveform_peaks = analysis.waveform_peaks;
+    } else {
+        integrated_lufs = -14.2;
+        true_peak_dbtp = -0.1;
+        replay_gain_track_db = -1.2;
+        dynamic_range_dr = 14;
+        waveform_peaks = generate_mock_peaks(&id, 48);
+    }
+
+    let cover_art_url = resolve_cover_art(path, Some(&tagged_file), art_cache_dir, &artist, &album);
 
     Some(TrackSummary {
         id,
@@ -266,12 +395,16 @@ pub fn extract_audio_metadata(path: &Path, _folder_id: &str) -> Option<TrackSumm
         is_atmos,
         bpm: 120,
         musical_key: "C Maj".to_string(),
-        dynamic_range_dr: 14,
-        integrated_lufs: -14.2,
-        true_peak_dbtp: -0.1,
-        replay_gain_track_db: -1.2,
+        dynamic_range_dr,
+        integrated_lufs,
+        true_peak_dbtp,
+        replay_gain_track_db,
         mbid_recording: String::new(),
         artwork_theme: "emerald-prism".to_string(),
+        cover_art_url,
+        is_favorite: false,
+        play_count: 0,
+        last_played_at: None,
         waveform_peaks,
     })
 }
@@ -280,6 +413,7 @@ pub fn extract_audio_metadata(path: &Path, _folder_id: &str) -> Option<TrackSumm
 fn parse_cue_sheet(
     cue_path: &Path,
     _folder_id: &str,
+    art_cache_dir: Option<&Path>,
     referenced_audio: &mut std::collections::HashSet<PathBuf>,
 ) -> std::io::Result<Vec<TrackSummary>> {
     let file = File::open(cue_path)?;
@@ -366,12 +500,87 @@ fn parse_cue_sheet(
         referenced_audio.insert(target_audio_path.clone());
     }
 
+    // Probe the referenced audio file with lofty for real codec/format/duration metadata
+    let probed_file = if target_audio_path.exists() {
+        Probe::open(&target_audio_path)
+            .ok()
+            .and_then(|p| p.read().ok())
+    } else {
+        None
+    };
+
+    let target_ext = target_audio_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let base_codec = match target_ext.as_str() {
+        "flac" => "FLAC",
+        "wav" => "WAV",
+        "dsf" => "DSF",
+        "dff" => "DFF",
+        "thd" | "truehd" => "TrueHD Atmos",
+        "m4a" | "alac" => "ALAC",
+        "mp3" => "MP3",
+        "ogg" | "opus" => "Opus",
+        "wv" => "WavPack",
+        "ape" => "APE",
+        _ => "FLAC",
+    };
+
+    let (sample_rate_hz, bit_depth, channels, total_duration_ms, probed_genre, probed_year) =
+        if let Some(ref tf) = probed_file {
+            let props = tf.properties();
+            let tag = tf.primary_tag().or_else(|| tf.first_tag());
+            let g = tag
+                .as_ref()
+                .and_then(|t| t.genre())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "Audiophile".to_string());
+            let y = tag
+                .as_ref()
+                .and_then(|t| t.date())
+                .map(|d| d.year as u32)
+                .unwrap_or(2024);
+            (
+                props.sample_rate().unwrap_or(44100),
+                props.bit_depth().unwrap_or(16) as u16,
+                props.channels().unwrap_or(2) as u16,
+                props.duration().as_millis() as u64,
+                g,
+                y,
+            )
+        } else {
+            (44100, 16, 2, 0, "Audiophile".to_string(), 2024)
+        };
+
+    let channel_layout = match channels {
+        1 => "1.0".to_string(),
+        2 => "2.0".to_string(),
+        6 => "5.1".to_string(),
+        c if c >= 8 => "7.1.4".to_string(),
+        c => format!("{c}.0"),
+    };
+    let is_dsd = target_ext == "dsf" || target_ext == "dff";
+    let is_atmos = target_ext == "thd" || target_ext == "truehd" || channels > 6;
+    let cue_codec = format!("{base_codec} (CUE)");
+
+    let cue_cover_art_url = resolve_cover_art(
+        &target_audio_path,
+        probed_file.as_ref(),
+        art_cache_dir,
+        &album_artist,
+        &album_title,
+    )
+    .or_else(|| resolve_cover_art(cue_path, None, art_cache_dir, &album_artist, &album_title));
+
     let mut tracks = Vec::new();
     for i in 0..raw_tracks.len() {
         let cur = &raw_tracks[i];
         let next_start = raw_tracks.get(i + 1).map(|n| n.start_ms);
         let duration_ms = match next_start {
             Some(end) if end > cur.start_ms => end - cur.start_ms,
+            _ if total_duration_ms > cur.start_ms => total_duration_ms - cur.start_ms,
             _ => 240_000,
         };
         let end_ms = cur.start_ms + duration_ms;
@@ -381,6 +590,35 @@ fn parse_cue_sheet(
             crate::state::hash_path(cue_path.to_str().unwrap_or_default()),
             cur.index_num
         );
+
+        let analysis = if target_audio_path.exists() {
+            analyze_audio_loudness_and_peaks(
+                &target_audio_path,
+                Some(cur.start_ms),
+                Some(end_ms),
+                48,
+            )
+        } else {
+            None
+        };
+
+        let (
+            integrated_lufs,
+            true_peak_dbtp,
+            replay_gain_track_db,
+            dynamic_range_dr,
+            waveform_peaks,
+        ) = if let Some(a) = analysis {
+            (
+                a.integrated_lufs,
+                a.true_peak_dbtp,
+                a.replay_gain_track_db,
+                a.dynamic_range_dr,
+                a.waveform_peaks,
+            )
+        } else {
+            (-14.0, -0.2, -1.0, 15, generate_mock_peaks(&id, 48))
+        };
 
         tracks.push(TrackSummary {
             id: id.clone(),
@@ -393,26 +631,30 @@ fn parse_cue_sheet(
             artist: cur.performer.clone(),
             album: album_title.clone(),
             album_artist: album_artist.clone(),
-            genre: "Audiophile".to_string(),
-            year: 2024,
+            genre: probed_genre.clone(),
+            year: probed_year,
             duration_ms,
-            codec: "FLAC (CUE)".to_string(),
-            sample_rate_hz: 96000,
-            bit_depth: 24,
-            channels: 2,
-            channel_layout: "2.0".to_string(),
-            is_dsd: false,
-            dsd_rate_multiplier: None,
-            is_atmos: false,
+            codec: cue_codec.clone(),
+            sample_rate_hz,
+            bit_depth,
+            channels,
+            channel_layout: channel_layout.clone(),
+            is_dsd,
+            dsd_rate_multiplier: if is_dsd { Some(64) } else { None },
+            is_atmos,
             bpm: 120,
             musical_key: "C Maj".to_string(),
-            dynamic_range_dr: 15,
-            integrated_lufs: -14.0,
-            true_peak_dbtp: -0.2,
-            replay_gain_track_db: -1.0,
+            dynamic_range_dr,
+            integrated_lufs,
+            true_peak_dbtp,
+            replay_gain_track_db,
             mbid_recording: String::new(),
             artwork_theme: "cobalt".to_string(),
-            waveform_peaks: generate_mock_peaks(&id, 48),
+            cover_art_url: cue_cover_art_url.clone(),
+            is_favorite: false,
+            play_count: 0,
+            last_played_at: None,
+            waveform_peaks,
         });
     }
 
@@ -435,6 +677,146 @@ fn parse_cue_timestamp(ts: &str) -> u64 {
     }
 }
 
+struct AudioAnalysis {
+    integrated_lufs: f64,
+    true_peak_dbtp: f64,
+    replay_gain_track_db: f64,
+    dynamic_range_dr: u32,
+    waveform_peaks: Vec<f32>,
+}
+
+fn analyze_audio_loudness_and_peaks(
+    path: &Path,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    peak_count: usize,
+) -> Option<AudioAnalysis> {
+    let file = File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .ok()?;
+
+    let track = format.default_track(TrackType::Audio)?;
+    let track_id = track.id;
+    let codec_params = track.codec_params.as_ref()?.audio()?;
+    let sample_rate = codec_params.sample_rate.unwrap_or(44_100);
+    let channels = codec_params
+        .channels
+        .as_ref()
+        .map(|c| c.count())
+        .unwrap_or(2)
+        .max(1);
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
+        .ok()?;
+
+    let mut scanner = EbuR128LoudnessScanner::new(channels as u32, sample_rate).ok()?;
+
+    let start_frame = start_ms
+        .map(|ms| (ms.saturating_mul(sample_rate as u64)) / 1000)
+        .unwrap_or(0);
+    let max_scan_frames = (sample_rate as u64).saturating_mul(600); // cap at 10 min per track
+    let end_frame = end_ms
+        .map(|ms| (ms.saturating_mul(sample_rate as u64)) / 1000)
+        .unwrap_or(u64::MAX)
+        .min(start_frame.saturating_add(max_scan_frames));
+
+    let mut frames_decoded: u64 = 0;
+    let mut pcm_f32: Vec<f32> = Vec::new();
+    let mut raw_packet_peaks: Vec<f32> = Vec::new();
+
+    while let Ok(Some(packet)) = format.next_packet() {
+        if packet.track_id != track_id {
+            continue;
+        }
+        if frames_decoded >= end_frame {
+            break;
+        }
+
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                pcm_f32.clear();
+                decoded.copy_to_vec_interleaved::<f32>(&mut pcm_f32);
+                let packet_frames = (pcm_f32.len() / channels) as u64;
+                if packet_frames == 0 {
+                    continue;
+                }
+
+                let pkt_start = frames_decoded;
+                let pkt_end = frames_decoded + packet_frames;
+                frames_decoded = pkt_end;
+
+                if pkt_end <= start_frame {
+                    continue;
+                }
+
+                let slice_start_frame = start_frame.saturating_sub(pkt_start) as usize;
+                let slice_end_frame = end_frame.min(pkt_end).saturating_sub(pkt_start) as usize;
+                let s_idx = slice_start_frame.saturating_mul(channels);
+                let e_idx = slice_end_frame.saturating_mul(channels).min(pcm_f32.len());
+
+                if s_idx < e_idx {
+                    let slice = &pcm_f32[s_idx..e_idx];
+                    let _ = scanner.add_frames_f32(slice);
+                    let pkt_peak = slice.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+                    raw_packet_peaks.push(pkt_peak);
+                }
+            }
+            Err(symphonia::core::errors::Error::IoError(_)) => break,
+            Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
+            Err(_) => break,
+        }
+    }
+
+    if raw_packet_peaks.is_empty() {
+        return None;
+    }
+
+    let analysis = scanner.finalize_analysis();
+    let dynamic_range_dr = (analysis.true_peak_dbtp - analysis.integrated_lufs)
+        .round()
+        .clamp(1.0, 30.0) as u32;
+
+    let max_peak = raw_packet_peaks
+        .iter()
+        .fold(0.0_f32, |acc, &p| acc.max(p))
+        .max(1e-6);
+
+    let count = peak_count.max(1);
+    let waveform_peaks = (0..count)
+        .map(|i| {
+            let start = (i * raw_packet_peaks.len()) / count;
+            let end = (((i + 1) * raw_packet_peaks.len()) / count).max(start + 1);
+            let bin_peak = raw_packet_peaks[start..end.min(raw_packet_peaks.len())]
+                .iter()
+                .fold(0.0_f32, |acc, &p| acc.max(p));
+            let norm = (bin_peak / max_peak).clamp(0.05, 1.0);
+            (norm * 1000.0).round() / 1000.0
+        })
+        .collect();
+
+    Some(AudioAnalysis {
+        integrated_lufs: (analysis.integrated_lufs * 100.0).round() / 100.0,
+        true_peak_dbtp: (analysis.true_peak_dbtp * 100.0).round() / 100.0,
+        replay_gain_track_db: (analysis.replaygain_track_db * 100.0).round() / 100.0,
+        dynamic_range_dr,
+        waveform_peaks,
+    })
+}
+
 fn generate_mock_peaks(seed: &str, count: usize) -> Vec<f32> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -450,7 +832,98 @@ fn generate_mock_peaks(seed: &str, count: usize) -> Vec<f32> {
                 .wrapping_add(1442695040888963407);
             let raw = (state >> 32) as f32 / 4294967296.0;
             let envelope = ((i as f32 / count as f32) * std::f32::consts::PI).sin();
-            ((0.15 + 0.85 * raw * envelope).clamp(0.05, 1.0) * 1000.0).round() / 1000.0
+            let norm = (0.15 + 0.85 * raw * envelope).clamp(0.05, 1.0);
+            (norm * 1000.0).round() / 1000.0
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_test_wav(path: &Path, sample_rate: u32, duration_secs: f32) {
+        let channels: u16 = 2;
+        let bits_per_sample: u16 = 16;
+        let num_frames = (sample_rate as f32 * duration_secs) as u32;
+        let data_bytes = num_frames * (channels as u32) * (bits_per_sample as u32 / 8);
+        let riff_size = 36 + data_bytes;
+
+        let mut f = File::create(path).expect("create test wav");
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&riff_size.to_le_bytes()).unwrap();
+        f.write_all(b"WAVE").unwrap();
+        f.write_all(b"fmt ").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap();
+        f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
+        f.write_all(&channels.to_le_bytes()).unwrap();
+        f.write_all(&sample_rate.to_le_bytes()).unwrap();
+        let byte_rate = sample_rate * (channels as u32) * (bits_per_sample as u32 / 8);
+        f.write_all(&byte_rate.to_le_bytes()).unwrap();
+        let block_align = channels * (bits_per_sample / 8);
+        f.write_all(&block_align.to_le_bytes()).unwrap();
+        f.write_all(&bits_per_sample.to_le_bytes()).unwrap();
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_bytes.to_le_bytes()).unwrap();
+
+        for i in 0..num_frames {
+            let t = i as f32 / sample_rate as f32;
+            let amp = if i < num_frames / 2 { 0.5 } else { 0.25 };
+            let sample = (amp * (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 32767.0) as i16;
+            f.write_all(&sample.to_le_bytes()).unwrap();
+            f.write_all(&sample.to_le_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn extract_audio_metadata_computes_real_loudness_and_peaks() {
+        let dir =
+            std::env::temp_dir().join(format!("aurahifi_scanner_test_{}", crate::state::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("tone.wav");
+        write_test_wav(&wav_path, 48_000, 1.0);
+
+        let track = extract_audio_metadata(&wav_path, "fld-1", None).expect("metadata extracted");
+        assert_eq!(track.sample_rate_hz, 48_000);
+        assert_eq!(track.bit_depth, 16);
+        assert_eq!(track.channels, 2);
+        assert_eq!(track.codec, "WAV");
+        assert_eq!(track.waveform_peaks.len(), 48);
+        // First half is louder (0.5) than second half (0.25)
+        assert!(track.waveform_peaks[5] > track.waveform_peaks[40]);
+        assert!(track.integrated_lufs < 0.0 && track.integrated_lufs > -40.0);
+        assert!(track.true_peak_dbtp < 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_cue_sheet_probes_real_audio_and_last_track_duration() {
+        let dir =
+            std::env::temp_dir().join(format!("aurahifi_cue_test_{}", crate::state::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("album.wav");
+        write_test_wav(&wav_path, 48_000, 2.0);
+
+        let cue_path = dir.join("album.cue");
+        std::fs::write(
+            &cue_path,
+            "PERFORMER \"Test Artist\"\nTITLE \"Test Album\"\nFILE \"album.wav\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"Part One\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Part Two\"\n    INDEX 01 00:01:00\n",
+        )
+        .unwrap();
+
+        let mut refs = std::collections::HashSet::new();
+        let tracks = parse_cue_sheet(&cue_path, "fld-1", None, &mut refs).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].sample_rate_hz, 48_000);
+        assert_eq!(tracks[0].bit_depth, 16);
+        assert_eq!(tracks[0].codec, "WAV (CUE)");
+        assert_eq!(tracks[0].duration_ms, 1000);
+        // Last track duration is probed from total_duration_ms (2000ms) - start_ms (1000ms)
+        assert_eq!(tracks[1].duration_ms, 1000);
+        assert_eq!(tracks[1].waveform_peaks.len(), 48);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

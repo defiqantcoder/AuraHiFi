@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -9,249 +9,122 @@ import {
   Zap,
 } from 'lucide-react';
 import { useAudioStore } from '../store/useAudioStore';
+import { audioBridge, type TrackSummary } from '../lib/audioBridge';
 import { AlbumArtwork } from '../components/AlbumArtwork';
 import { applyApprovedTagDiffs, type MetadataAlbumJob } from '../lib/studioHelpers';
 
-const INITIAL_METADATA_JOBS: MetadataAlbumJob[] = [
-  {
-    id: 'meta-spaces',
-    albumTitle: 'Spaces — 24/192 Reference Pressing',
-    artist: 'Nils Frahm',
-    trackCount: 2,
-    codecSummary: 'FLAC 24/192',
-    acoustIdConfidencePct: 99,
-    chromaprintStatus: 'matched',
-    mbidRelease: '4f39a1c8-80e2-45e0-a611-29b9f1080c41',
-    selectedCoverId: 'cov-spaces-1',
-    coverCandidates: [
-      {
-        id: 'cov-spaces-1',
-        label: 'Front Cover (Erased Tapes 2013)',
-        resolution: '1200 × 1200 px',
-        source: 'Cover Art Archive',
-        sizeKb: 684,
-        theme: 'emerald-prism',
-      },
-      {
-        id: 'cov-spaces-2',
-        label: '24/192 Studio Master Sleeve',
-        resolution: '1200 × 1200 px',
-        source: 'Discogs Release #5124901',
-        sizeKb: 742,
-        theme: 'slate-mono',
-      },
-      {
-        id: 'cov-spaces-3',
-        label: 'Vinyl Gatefold Inner Scan',
-        resolution: '1200 × 1200 px',
-        source: 'Cover Art Archive',
-        sizeKb: 810,
-        theme: 'obsidian-gold',
-      },
-    ],
-    lrcSource: 'LRCLIB (lrclib.net · 300ms queue)',
-    lrcPreview: [
-      '[00:00.00] Tape hiss floor — Studer A800 1/2" master reel',
-      '[00:18.40] Felt-damped upright piano harmonics enter (Close Neumann U47)',
-      '[00:52.10] Analog Juno-60 arpeggio blooms across stereo soundstage',
-      '[01:36.80] Dynamic crest +14 dB — peak transient at 192.0 kHz',
-      '[02:30.00] Natural hall decay at Funkhaus Berlin Saal 3',
-    ],
-    fields: [
-      {
-        field: 'album',
-        label: 'Album Title',
-        currentValue: 'Spaces — 24/192 Reference Pressing',
-        proposedValue: 'Spaces (Erased Tapes 24/192 Master)',
-        changed: true,
-        approved: true,
-      },
-      {
-        field: 'artist',
-        label: 'Album Artist',
-        currentValue: 'Nils Frahm',
-        proposedValue: 'Nils Frahm',
-        changed: false,
-        approved: false,
-      },
-      {
-        field: 'genre',
-        label: 'Genre',
-        currentValue: 'Modern Classical',
-        proposedValue: 'Modern Classical / Neoclassical',
-        changed: true,
-        approved: true,
-      },
-      {
-        field: 'year',
-        label: 'Original Release Date',
-        currentValue: '2013',
-        proposedValue: '2013-11-19',
-        changed: true,
-        approved: true,
-      },
-      {
-        field: 'label',
-        label: 'Catalog & Label',
-        currentValue: '(missing)',
-        proposedValue: 'Erased Tapes Records · ERATP055',
-        changed: true,
-        approved: true,
-      },
-      {
-        field: 'mbid_release',
-        label: 'MUSICBRAINZ_ALBUMID',
-        currentValue: '(missing)',
-        proposedValue: '4f39a1c8-80e2-45e0-a611-29b9f1080c41',
-        changed: true,
-        approved: true,
-      },
-    ],
-  },
-  {
-    id: 'meta-debby',
-    albumTitle: 'Waltz for Debby — Analog Tape to DSD256',
-    artist: 'Bill Evans Trio',
-    trackCount: 1,
-    codecSummary: 'DSF DSD256',
-    acoustIdConfidencePct: 97,
-    chromaprintStatus: 'matched',
-    mbidRelease: 'c018d8a0-149b-41fa-8fd4-7e01f2b82b12',
-    selectedCoverId: 'cov-debby-1',
-    coverCandidates: [
-      {
-        id: 'cov-debby-1',
-        label: 'Riverside RLP 399 Original Front',
-        resolution: '1200 × 1200 px',
-        source: 'Cover Art Archive',
-        sizeKb: 620,
-        theme: 'amber-tape',
-      },
-      {
-        id: 'cov-debby-2',
-        label: 'Analogue Productions DSD256 Jacket',
-        resolution: '1200 × 1200 px',
-        source: 'Discogs Release #9811402',
-        sizeKb: 790,
-        theme: 'obsidian-gold',
-      },
-    ],
-    lrcSource: 'LRCLIB + Village Vanguard Session Notes',
-    lrcPreview: [
-      '[00:00.00] Ambient room clink — Village Vanguard, New York, June 25 1961',
-      '[00:14.20] Bill Evans — delicate rubato chord voicings (Steinway D)',
-      '[00:48.50] Scott LaFaro — conversational upright bass counterpoint',
-      '[01:44.00] Paul Motian — featherlight brush sweep on snare',
-    ],
-    fields: [
-      {
-        field: 'album',
-        label: 'Album Title',
-        currentValue: 'Waltz for Debby — Analog Tape to DSD256',
-        proposedValue: 'Waltz for Debby (Live at the Village Vanguard)',
-        changed: true,
-        approved: true,
-      },
-      {
-        field: 'artist',
-        label: 'Album Artist',
-        currentValue: 'Bill Evans Trio',
-        proposedValue: 'Bill Evans Trio',
-        changed: false,
-        approved: false,
-      },
-      {
-        field: 'label',
-        label: 'Catalog & Label',
-        currentValue: '(missing)',
-        proposedValue: 'Riverside Records · RLP 9399 / APJ 009',
-        changed: true,
-        approved: true,
-      },
-      {
-        field: 'recording_venue',
-        label: 'Recording Venue',
-        currentValue: '(missing)',
-        proposedValue: 'Village Vanguard, New York City (1961-06-25)',
-        changed: true,
-        approved: true,
-      },
-    ],
-  },
-  {
-    id: 'meta-point',
-    albumTitle: 'Point — Dolby TrueHD Atmos Reference',
-    artist: 'Yello',
-    trackCount: 1,
-    codecSummary: 'TrueHD Atmos 7.1.4',
-    acoustIdConfidencePct: 96,
-    chromaprintStatus: 'matched',
-    mbidRelease: '882a10f9-44b1-4b23-a390-f1230a887011',
-    selectedCoverId: 'cov-point-1',
-    coverCandidates: [
-      {
-        id: 'cov-point-1',
-        label: 'Blu-ray Pure Audio Atmos Front',
-        resolution: '1200 × 1200 px',
-        source: 'Cover Art Archive',
-        sizeKb: 710,
-        theme: 'cobalt',
-      },
-      {
-        id: 'cov-point-2',
-        label: 'Polydor Deluxe Sleeve',
-        resolution: '1200 × 1200 px',
-        source: 'Discogs Release #15822109',
-        sizeKb: 645,
-        theme: 'slate-mono',
-      },
-    ],
-    lrcSource: 'LRCLIB Synced .lrc (verified 300ms queue)',
-    lrcPreview: [
-      '[00:00.00] Sub-bass LFE bed lock (38 Hz fundamental)',
-      '[00:16.00] Height channels Top-FL / Top-FR percussive shimmer',
-      '[00:42.50] Waba duba, moving through the wide horizon',
-      '[01:14.20] Discrete object pan — 360° azimuth sweep (+24° elevation)',
-    ],
-    fields: [
-      {
-        field: 'album',
-        label: 'Album Title',
-        currentValue: 'Point — Dolby TrueHD Atmos Reference',
-        proposedValue: 'Point (Dolby Atmos Pure Audio Blu-ray)',
-        changed: true,
-        approved: true,
-      },
-      {
-        field: 'label',
-        label: 'Catalog & Label',
-        currentValue: '(missing)',
-        proposedValue: 'Polydor / Universal · 0602508914010',
-        changed: true,
-        approved: true,
-      },
-      {
-        field: 'channel_spec',
-        label: 'Spatial Bed Metadata',
-        currentValue: '7.1.4',
-        proposedValue: 'Dolby TrueHD 7.1.4 + 11 Dynamic Objects',
-        changed: true,
-        approved: true,
-      },
-    ],
-  },
-];
+function buildJobsFromTracks(tracks: TrackSummary[]): MetadataAlbumJob[] {
+  const byAlbum = new Map<string, TrackSummary[]>();
+  for (const trk of tracks) {
+    const key = trk.album || 'Unknown Album';
+    const arr = byAlbum.get(key) ?? [];
+    arr.push(trk);
+    byAlbum.set(key, arr);
+  }
+
+  return Array.from(byAlbum.entries()).map(([albumTitle, albumTracks]) => {
+    const first = albumTracks[0];
+    const codecSummary = first.isDsd
+      ? `DSF DSD${first.dsdRateMultiplier ?? 128}`
+      : first.isAtmos
+      ? `${first.codec} ${first.channelLayout}`
+      : `${first.codec} ${first.bitDepth}/${Math.round(first.sampleRateHz / 1000)}`;
+
+    return {
+      id: `meta-${first.id}`,
+      albumTitle,
+      artist: first.albumArtist || first.artist,
+      trackCount: albumTracks.length,
+      codecSummary,
+      acoustIdConfidencePct: 0,
+      chromaprintStatus: 'matched',
+      mbidRelease: first.mbidRecording || '',
+      selectedCoverId: `cov-${first.id}-1`,
+      coverCandidates: [
+        {
+          id: `cov-${first.id}-1`,
+          label: first.coverArtUrl ? 'Embedded / Local Cover Art' : 'Studio Vector Fallback',
+          resolution: first.coverArtUrl ? 'Native Resolution' : 'Vector SVG',
+          source: first.coverArtUrl ? 'Local Library Cache' : 'AuraHiFi Fallback',
+          sizeKb: 0,
+          theme: first.artworkTheme,
+        },
+      ],
+      lrcSource: 'LRCLIB (lrclib.net · 300ms queue)',
+      lrcPreview: [],
+      fields: [
+        {
+          field: 'album',
+          label: 'Album Title',
+          currentValue: albumTitle,
+          proposedValue: albumTitle,
+          changed: false,
+          approved: false,
+        },
+        {
+          field: 'artist',
+          label: 'Album Artist',
+          currentValue: first.albumArtist || first.artist,
+          proposedValue: first.albumArtist || first.artist,
+          changed: false,
+          approved: false,
+        },
+        {
+          field: 'genre',
+          label: 'Genre',
+          currentValue: first.genre,
+          proposedValue: first.genre,
+          changed: false,
+          approved: false,
+        },
+        {
+          field: 'year',
+          label: 'Release Year',
+          currentValue: String(first.year),
+          proposedValue: String(first.year),
+          changed: false,
+          approved: false,
+        },
+      ],
+    };
+  });
+}
 
 export function MetadataWorkbenchView() {
+  const tracks = useAudioStore((s) => s.tracks);
   const commitAlbumMetadata = useAudioStore((s) => s.commitAlbumMetadata);
   const triggerMusicBrainz503 = useAudioStore((s) => s.triggerMusicBrainz503);
 
-  const [jobs, setJobs] = useState<MetadataAlbumJob[]>(INITIAL_METADATA_JOBS);
-  const [selectedJobId, setSelectedJobId] = useState<string>(INITIAL_METADATA_JOBS[0].id);
+  const derivedJobs = useMemo(() => buildJobsFromTracks(tracks), [tracks]);
+  const [jobs, setJobs] = useState<MetadataAlbumJob[]>(derivedJobs);
+  const [selectedJobId, setSelectedJobId] = useState<string>(derivedJobs[0]?.id ?? '');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [fingerprinting, setFingerprinting] = useState(false);
 
+  useEffect(() => {
+    setJobs(derivedJobs);
+    setSelectedJobId((prev) =>
+      derivedJobs.some((j) => j.id === prev) ? prev : (derivedJobs[0]?.id ?? '')
+    );
+  }, [derivedJobs]);
+
   const activeJob = jobs.find((j) => j.id === selectedJobId) ?? jobs[0];
+
+  if (!activeJob) {
+    return (
+      <div className="@container mx-auto max-w-[1280px] space-y-5">
+        <header>
+          <h1 className="font-display text-[28px] leading-tight font-semibold tracking-[-0.02em] text-[#F2F4F8]">
+            Metadata Enricher &amp; Tag Diff Workbench
+          </h1>
+          <p className="mt-1 text-sm text-[#9AA4B2]">
+            Scan a music folder in Library to inspect and enrich album metadata.
+          </p>
+        </header>
+      </div>
+    );
+  }
+
   const approvedCount = activeJob.fields.filter((f) => f.changed && f.approved).length;
   const changedCount = activeJob.fields.filter((f) => f.changed).length;
 
@@ -277,46 +150,79 @@ export function MetadataWorkbenchView() {
   };
 
   const handleReFingerprint = async () => {
+    const albumTracks = tracks.filter((t) => (t.album || 'Unknown Album') === activeJob.albumTitle);
+    const primaryTrack = albumTracks[0];
+    if (!primaryTrack) return;
+
     setFingerprinting(true);
     setStatusMessage(null);
-    await new Promise((r) => setTimeout(r, 260));
-    setJobs((prev) =>
-      prev.map((j) =>
-        j.id === activeJob.id
-          ? {
-              ...j,
-              acoustIdConfidencePct: Math.min(99, j.acoustIdConfidencePct + 1),
-              chromaprintStatus: 'matched',
+    try {
+      const res = await audioBridge.enrichTrackMetadata(primaryTrack.id, {
+        useAcoustId: true,
+        fetchCoverArt: true,
+        fetchSyncedLyrics: true,
+        respectRateLimits: true,
+      });
+
+      setJobs((prev) =>
+        prev.map((j) => {
+          if (j.id !== activeJob.id) return j;
+          const updatedFields = j.fields.map((f) => {
+            const proposed = res.proposedFields[f.field];
+            if (proposed !== undefined && proposed.trim() !== '') {
+              const isChanged = proposed !== f.currentValue;
+              return {
+                ...f,
+                proposedValue: proposed,
+                changed: isChanged,
+                approved: isChanged,
+              };
             }
-          : j
-      )
-    );
-    setFingerprinting(false);
-    setStatusMessage(
-      `Chromaprint AcoustID re-verified for "${activeJob.albumTitle}" (confidence ${Math.min(
-        99,
-        activeJob.acoustIdConfidencePct + 1
-      )}%, MBID ${activeJob.mbidRelease.slice(0, 8)}…).`
-    );
+            return f;
+          });
+          return {
+            ...j,
+            acoustIdConfidencePct: res.acoustIdConfidencePct,
+            chromaprintStatus: res.status === 'matched' ? 'matched' : 'fingerprinting',
+            mbidRelease: res.mbidRelease ?? res.mbidRecording ?? j.mbidRelease,
+            fields: updatedFields,
+          };
+        })
+      );
+
+      setStatusMessage(
+        `Chromaprint AcoustID ${res.status} for "${activeJob.albumTitle}" (confidence ${res.acoustIdConfidencePct}%${
+          res.mbidRelease ? `, MBID ${res.mbidRelease.slice(0, 8)}…` : ''
+        }).`
+      );
+    } catch (err) {
+      setStatusMessage(`Chromaprint enrichment failed: ${String(err)}`);
+    } finally {
+      setFingerprinting(false);
+    }
   };
 
-  const handleWriteApprovedTags = () => {
+  const handleWriteApprovedTags = async () => {
     const oldAlbum = activeJob.albumTitle;
     const nextJob = applyApprovedTagDiffs(activeJob);
+    const albumTrackIds = tracks
+      .filter((t) => (t.album || 'Unknown Album') === oldAlbum)
+      .map((t) => t.id);
 
-    const albumField = activeJob.fields.find((f) => f.field === 'album' && f.approved && f.changed);
-    const genreField = activeJob.fields.find((f) => f.field === 'genre' && f.approved && f.changed);
+    const patch: Record<string, string> = {};
+    for (const f of activeJob.fields) {
+      if (f.approved && f.changed && f.proposedValue) {
+        patch[f.field] = f.proposedValue;
+      }
+    }
 
-    if (albumField || genreField) {
-      const patch: Record<string, string> = {};
-      if (albumField?.proposedValue) patch.album = albumField.proposedValue;
-      if (genreField?.proposedValue) patch.genre = genreField.proposedValue;
-      void commitAlbumMetadata(oldAlbum, patch);
+    if (Object.keys(patch).length > 0 && albumTrackIds.length > 0) {
+      await commitAlbumMetadata(oldAlbum, patch, albumTrackIds);
     }
 
     setJobs((prev) => prev.map((j) => (j.id === activeJob.id ? nextJob : j)));
     setStatusMessage(
-      `Wrote ${approvedCount} approved tag field${approvedCount === 1 ? '' : 's'} & embedded 1200px cover art via Lofty (atomic temp-file swap, zero audio stream alteration).`
+      `Wrote ${approvedCount} approved tag field${approvedCount === 1 ? '' : 's'} via Lofty & updated SQLite.`
     );
   };
 

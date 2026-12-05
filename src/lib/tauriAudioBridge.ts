@@ -19,6 +19,7 @@ import type {
   CredentialStatus,
   DacProbeReport,
   DsdCapability,
+  EngineSettings,
   GeminiApiKeyStatus,
   HardwareEvent,
   InstalledAddon,
@@ -37,6 +38,7 @@ import type {
   TooltipExplanation,
   TrackSummary,
   TransportCommand,
+  UserPlaylist,
 } from './audioBridge';
 
 interface TauriChannelLike<T> {
@@ -46,6 +48,7 @@ interface TauriChannelLike<T> {
 interface TauriCoreModule {
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   Channel: new <T>() => TauriChannelLike<T>;
+  convertFileSrc: (filePath: string, protocol?: string) => string;
 }
 
 let cachedTauriCorePromise: Promise<TauriCoreModule> | null = null;
@@ -113,6 +116,63 @@ export class TauriAudioBridge implements AudioBridge {
       console.warn('Native folder picker error or fallback:', err);
       return null;
     }
+  }
+
+  async pickSofaFile(): Promise<string | null> {
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog');
+      const selected = await open({
+        directory: false,
+        multiple: false,
+        title: 'Select Custom .sofa HRIR File',
+        filters: [{ name: 'SOFA HRTF', extensions: ['sofa'] }],
+      });
+      if (!selected) return null;
+      return Array.isArray(selected) ? selected[0] ?? null : selected;
+    } catch (err) {
+      console.warn('Native SOFA file picker error:', err);
+      return null;
+    }
+  }
+
+  getEngineSettings(): Promise<EngineSettings> {
+    return this.invokeCmd<EngineSettings>('get_engine_settings');
+  }
+
+  saveEngineSettings(settings: EngineSettings): Promise<void> {
+    return this.invokeCmd<void>('save_engine_settings', { settings });
+  }
+
+  listPlaylists(): Promise<UserPlaylist[]> {
+    return this.invokeCmd<UserPlaylist[]>('list_playlists');
+  }
+
+  createPlaylist(name: string): Promise<UserPlaylist> {
+    return this.invokeCmd<UserPlaylist>('create_playlist', { name });
+  }
+
+  renamePlaylist(id: string, name: string): Promise<void> {
+    return this.invokeCmd<void>('rename_playlist', { id, name });
+  }
+
+  deletePlaylist(id: string): Promise<void> {
+    return this.invokeCmd<void>('delete_playlist', { id });
+  }
+
+  addTracksToPlaylist(playlistId: string, trackIds: string[]): Promise<void> {
+    return this.invokeCmd<void>('add_tracks_to_playlist', { playlistId, trackIds });
+  }
+
+  removeTrackFromPlaylist(playlistId: string, trackId: string): Promise<void> {
+    return this.invokeCmd<void>('remove_track_from_playlist', { playlistId, trackId });
+  }
+
+  toggleTrackFavorite(trackId: string): Promise<boolean> {
+    return this.invokeCmd<boolean>('toggle_track_favorite', { trackId });
+  }
+
+  recordTrackPlay(trackId: string): Promise<void> {
+    return this.invokeCmd<void>('record_track_play', { trackId });
   }
 
   getOnboardingStatus(): Promise<OnboardingStatus> {
@@ -187,12 +247,39 @@ export class TauriAudioBridge implements AudioBridge {
     });
   }
 
-  generateSmartPlaylist(query: SmartPlaylistQuery): Promise<TrackSummary[]> {
-    return this.invokeCmd<TrackSummary[]>('generate_smart_playlist', { query });
+  private mapTrackCoverArt(
+    tracks: TrackSummary[],
+    convertFileSrc: (filePath: string, protocol?: string) => string
+  ): TrackSummary[] {
+    return tracks.map((track) => {
+      const url = track.coverArtUrl;
+      if (!url) return track;
+      if (
+        url.startsWith('http://') ||
+        url.startsWith('https://') ||
+        url.startsWith('asset:') ||
+        url.startsWith('data:') ||
+        url.startsWith('blob:')
+      ) {
+        return track;
+      }
+      return {
+        ...track,
+        coverArtUrl: convertFileSrc(url),
+      };
+    });
   }
 
-  listTracks(): Promise<TrackSummary[]> {
-    return this.invokeCmd<TrackSummary[]>('list_tracks');
+  async generateSmartPlaylist(query: SmartPlaylistQuery): Promise<TrackSummary[]> {
+    const { invoke, convertFileSrc } = await loadTauriCore();
+    const tracks = await invoke<TrackSummary[]>('generate_smart_playlist', { query });
+    return this.mapTrackCoverArt(tracks, convertFileSrc);
+  }
+
+  async listTracks(): Promise<TrackSummary[]> {
+    const { invoke, convertFileSrc } = await loadTauriCore();
+    const tracks = await invoke<TrackSummary[]>('list_tracks');
+    return this.mapTrackCoverArt(tracks, convertFileSrc);
   }
 
   getLyrics(trackId: string): Promise<LyricsPayload> {
@@ -328,6 +415,18 @@ export class TauriAudioBridge implements AudioBridge {
     options: MetadataEnrichRequest
   ): Promise<MetadataEnrichResult> {
     return this.invokeCmd<MetadataEnrichResult>('enrich_track_metadata', { trackId, options });
+  }
+
+  async applyApprovedTagDiff(
+    trackId: string,
+    approvedFields: Record<string, string>
+  ): Promise<TrackSummary> {
+    const { invoke, convertFileSrc } = await loadTauriCore();
+    const updated = await invoke<TrackSummary>('apply_approved_tag_diff', {
+      trackId,
+      approvedFields,
+    });
+    return this.mapTrackCoverArt([updated], convertFileSrc)[0];
   }
 
   generatePipeWireConfig(

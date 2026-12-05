@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
 import {
   AlignLeft,
+  ArrowDown,
+  ArrowUp,
   ListMusic,
   Lock,
   Play,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useAudioStore } from '../store/useAudioStore';
@@ -17,6 +20,9 @@ export function ContextDrawer() {
   const tracks = useAudioStore((s) => s.tracks);
   const playback = useAudioStore((s) => s.playback);
   const playTrack = useAudioStore((s) => s.playTrack);
+  const removeFromQueue = useAudioStore((s) => s.removeFromQueue);
+  const reorderQueue = useAudioStore((s) => s.reorderQueue);
+  const clearQueue = useAudioStore((s) => s.clearQueue);
   const lyricsCache = useAudioStore((s) => s.lyricsCache);
   const loadLyricsForTrack = useAudioStore((s) => s.loadLyricsForTrack);
 
@@ -84,7 +90,16 @@ export function ContextDrawer() {
           <div className="space-y-2">
             <div className="mb-3 flex items-center justify-between text-xs text-[#9AA4B2]">
               <span>Lock-free gapless ring buffer</span>
-              <span className="mono-telemetry text-[#F2F4F8]">{queueTracks.length} tracks</span>
+              <div className="flex items-center gap-2">
+                <span className="mono-telemetry text-[#F2F4F8]">{queueTracks.length} tracks</span>
+                <button
+                  type="button"
+                  onClick={() => void clearQueue()}
+                  className="rounded-[6px] border border-[#2B3342] bg-[#0B0D10] px-2 py-0.5 text-[11px] text-[#9AA4B2] hover:border-[#EF4444]/60 hover:text-[#EF4444]"
+                >
+                  Clear
+                </button>
+              </div>
             </div>
 
             {queueTracks.map((trk, idx) => {
@@ -93,7 +108,7 @@ export function ContextDrawer() {
               const rateChange = requiresSampleRateSwitchLock(prev, trk);
 
               return (
-                <div key={trk.id}>
+                <div key={`${trk.id}-${idx}`}>
                   {rateChange.required && prev && (
                     <div className="my-1.5 flex items-center gap-2 px-2 mono-telemetry text-[10px] text-[#F59E0B]">
                       <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -104,39 +119,77 @@ export function ContextDrawer() {
                     </div>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={() => void playTrack(trk.id)}
-                    className={`flex w-full items-center gap-3 rounded-[10px] border p-2.5 text-left transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-[#38BDF8] ${
+                  <div
+                    className={`flex w-full items-center gap-2 rounded-[10px] border p-2.5 text-left transition-colors duration-150 ${
                       isCurrent
                         ? 'border-[#10B981]/60 bg-[#1C222D]'
                         : 'border-[#2B3342] bg-[#0B0D10] hover:bg-[#1C222D]'
                     }`}
                   >
-                    <AlbumArtwork theme={trk.artworkTheme} title={trk.title} size="sm" />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        {isCurrent && (
-                          <Play className="h-3 w-3 shrink-0 fill-[#10B981] text-[#10B981]" aria-hidden="true" />
-                        )}
-                        <span className="truncate text-xs font-semibold text-[#F2F4F8]">
-                          {trk.title}
-                        </span>
+                    <button
+                      type="button"
+                      onClick={() => void playTrack(trk.id)}
+                      className="flex min-w-0 flex-1 items-center gap-3 text-left focus-visible:outline-2 focus-visible:outline-[#38BDF8]"
+                    >
+                      <AlbumArtwork
+                        theme={trk.artworkTheme}
+                        title={trk.title}
+                        coverArtUrl={trk.coverArtUrl}
+                        size="sm"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          {isCurrent && (
+                            <Play className="h-3 w-3 shrink-0 fill-[#10B981] text-[#10B981]" aria-hidden="true" />
+                          )}
+                          <span className="truncate text-xs font-semibold text-[#F2F4F8]">
+                            {trk.title}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] text-[#9AA4B2]">{trk.artist}</div>
+                        <div className="mt-1 flex items-center gap-1.5 mono-telemetry text-[10px] text-[#9AA4B2]">
+                          <span className="text-[#F2F4F8]">{trk.codec}</span>
+                          <span>·</span>
+                          <span>
+                            {trk.isDsd
+                              ? formatSampleRate(trk.sampleRateHz, true, trk.dsdRateMultiplier)
+                              : `${formatSampleRate(trk.sampleRateHz)} / ${trk.bitDepth}b`}
+                          </span>
+                          <span>·</span>
+                          <span>{formatTimecode(trk.durationMs)}</span>
+                        </div>
                       </div>
-                      <div className="mt-0.5 truncate text-[11px] text-[#9AA4B2]">{trk.artist}</div>
-                      <div className="mt-1 flex items-center gap-1.5 mono-telemetry text-[10px] text-[#9AA4B2]">
-                        <span className="text-[#F2F4F8]">{trk.codec}</span>
-                        <span>·</span>
-                        <span>
-                          {trk.isDsd
-                            ? formatSampleRate(trk.sampleRateHz, true, trk.dsdRateMultiplier)
-                            : `${formatSampleRate(trk.sampleRateHz)} / ${trk.bitDepth}b`}
-                        </span>
-                        <span>·</span>
-                        <span>{formatTimecode(trk.durationMs)}</span>
-                      </div>
+                    </button>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => void reorderQueue(idx, idx - 1)}
+                        aria-label="Move up in queue"
+                        className="rounded p-1 text-[#9AA4B2] hover:bg-[#14181F] hover:text-[#F2F4F8] disabled:opacity-30"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === queueTracks.length - 1}
+                        onClick={() => void reorderQueue(idx, idx + 1)}
+                        aria-label="Move down in queue"
+                        className="rounded p-1 text-[#9AA4B2] hover:bg-[#14181F] hover:text-[#F2F4F8] disabled:opacity-30"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void removeFromQueue(idx)}
+                        aria-label="Remove from queue"
+                        className="rounded p-1 text-[#9AA4B2] hover:bg-[#14181F] hover:text-[#EF4444]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
-                  </button>
+                  </div>
                 </div>
               );
             })}
