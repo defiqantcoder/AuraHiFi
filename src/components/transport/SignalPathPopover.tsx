@@ -64,6 +64,8 @@ export function SignalPathPopover() {
   const claimDbusReservation = useAudioStore((s) => s.claimDbusReservation);
   const triggerUsbReconnect = useAudioStore((s) => s.triggerUsbReconnect);
   const toggleDrawer = useAudioStore((s) => s.toggleDrawer);
+  const spatialConfig = useAudioStore((s) => s.spatialConfig);
+  const updateSpatialConfig = useAudioStore((s) => s.updateSpatialConfig);
   const applySignalPathPreviewPreset = useAudioStore((s) => s.applySignalPathPreviewPreset);
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -215,11 +217,16 @@ export function SignalPathPopover() {
           </div>
         )}
 
-        {/* Hardware Error Recovery Actions */}
+        {/* Hardware & DSP Error Recovery Actions */}
         {signalPath.error && (
           <div className="mt-2 rounded-[8px] border border-[#EF4444]/50 bg-[#EF4444]/10 p-2.5 text-[11px]">
             <div className="font-semibold text-[#EF4444]">{signalPath.error.title}</div>
             <p className="mt-0.5 text-[#FCA5A5]">{signalPath.error.message}</p>
+            {signalPath.error.technicalDetail && (
+              <p className="mt-0.5 mono-telemetry text-[10px] text-[#9AA4B2]">
+                {signalPath.error.technicalDetail}
+              </p>
+            )}
             <div className="mt-2 flex items-center gap-2">
               {signalPath.error.code === 'ALSA_EBUSY' && (
                 <button
@@ -235,6 +242,33 @@ export function SignalPathPopover() {
                   type="button"
                   onClick={() => void triggerUsbReconnect()}
                   className="rounded-[6px] bg-[#10B981] px-2.5 py-1 text-[11px] font-semibold text-[#06130E] hover:bg-[#34D399]"
+                >
+                  {signalPath.error.recoveryActionLabel}
+                </button>
+              )}
+              {signalPath.error.code === 'ALSA_STREAM_ERROR' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    toggleDrawer('dac');
+                  }}
+                  className="rounded-[6px] bg-[#10B981] px-2.5 py-1 text-[11px] font-semibold text-[#06130E] hover:bg-[#34D399]"
+                >
+                  {signalPath.error.recoveryActionLabel}
+                </button>
+              )}
+              {signalPath.error.code === 'SPATIAL_DSP_ERROR' && spatialConfig && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void updateSpatialConfig({
+                      ...spatialConfig,
+                      sofaProfileName: 'SADIE D1 Neutral (Default)',
+                      sofaFilePath: '/usr/share/aurahifi/sofa/sadie_d1_neutral_48k.sofa',
+                    })
+                  }
+                  className="rounded-[6px] bg-[#38BDF8] px-2.5 py-1 text-[11px] font-semibold text-[#06121A] hover:bg-[#7DD3FC]"
                 >
                   {signalPath.error.recoveryActionLabel}
                 </button>
@@ -299,25 +333,27 @@ export function SignalPathPopover() {
           </button>
         </div>
 
-        {/* Compact Preview State Switcher */}
-        <div className="border-t border-[#2B3342] pt-2">
-          <div className="mb-1.5 text-[10px] font-semibold tracking-[0.06em] text-[#9AA4B2] uppercase">
-            Preview State Switcher
+        {/* Compact Preview State Switcher (Dev / Preview Only) */}
+        {import.meta.env.DEV && (
+          <div className="border-t border-[#2B3342] pt-2">
+            <div className="mb-1.5 text-[10px] font-semibold tracking-[0.06em] text-[#9AA4B2] uppercase">
+              Preview State Switcher
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {PREVIEW_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  disabled={switchingPreset !== null}
+                  onClick={() => void handlePresetClick(preset.id)}
+                  className="rounded-[6px] border border-[#2B3342] bg-[#14181F] px-2 py-1 text-left mono-telemetry text-[10px] text-[#9AA4B2] transition-colors duration-150 hover:border-[#38BDF8] hover:text-[#F2F4F8]"
+                >
+                  {switchingPreset === preset.id ? 'Switching...' : preset.label}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="grid grid-cols-2 gap-1.5">
-            {PREVIEW_PRESETS.map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                disabled={switchingPreset !== null}
-                onClick={() => void handlePresetClick(preset.id)}
-                className="rounded-[6px] border border-[#2B3342] bg-[#14181F] px-2 py-1 text-left mono-telemetry text-[10px] text-[#9AA4B2] transition-colors duration-150 hover:border-[#38BDF8] hover:text-[#F2F4F8]"
-              >
-                {switchingPreset === preset.id ? 'Switching...' : preset.label}
-              </button>
-            ))}
-          </div>
-        </div>
+        )}
       </div>
     </div>
   );

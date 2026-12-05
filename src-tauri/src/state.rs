@@ -372,14 +372,19 @@ impl InnerState {
         };
 
         let live_devices = device_monitor::enumerate_audio_devices();
-        let devices = if live_devices
+        let allow_mock_devices = cfg!(debug_assertions)
+            || std::env::var("AURAHIFI_ALLOW_SIMULATION").as_deref() == Ok("1");
+        let devices = if !allow_mock_devices {
+            // Production builds use real ALSA hardware enumeration exclusively.
+            live_devices
+        } else if live_devices
             .iter()
             .any(|d| d.transport_type == TransportType::Usb)
         {
             live_devices
         } else if !live_devices.is_empty() {
-            // Keep real host internal/HDMI cards first alongside audiophile reference profiles
-            // so the UI remains immediately inspectable when no external USB DAC is plugged in.
+            // In dev/simulation builds, keep audiophile reference profiles alongside host cards
+            // when no external USB DAC is plugged in.
             let mut merged = devices;
             for live in live_devices {
                 if !merged.iter().any(|d| d.alsa_id == live.alsa_id) {

@@ -370,39 +370,41 @@ export function DacSwitcherDrawer({ onClose }: DacSwitcherDrawerProps) {
         </section>
       </div>
 
-      {/* Discreet Dev-Test Bar inside Drawer */}
-      <div className="shrink-0 border-t border-[#2B3342] bg-[#0B0D10] p-3">
-        <div className="mb-2 flex items-center gap-1.5 text-[10px] font-semibold tracking-[0.08em] text-[#9AA4B2] uppercase">
-          <Wrench className="h-3 w-3 text-[#9AA4B2]" aria-hidden="true" />
-          udev &amp; ALSA Test Harness
+      {/* Discreet Dev-Test Bar inside Drawer (Dev / Preview Only) */}
+      {import.meta.env.DEV && (
+        <div className="shrink-0 border-t border-[#2B3342] bg-[#0B0D10] p-3">
+          <div className="mb-2 flex items-center gap-1.5 text-[10px] font-semibold tracking-[0.08em] text-[#9AA4B2] uppercase">
+            <Wrench className="h-3 w-3 text-[#9AA4B2]" aria-hidden="true" />
+            udev &amp; ALSA Test Harness
+          </div>
+          <div className="grid grid-cols-1 gap-1.5">
+            <button
+              type="button"
+              onClick={() => void triggerUsbPlugIn()}
+              className="flex items-center justify-center gap-1.5 rounded-[6px] border border-[#2B3342] bg-[#14181F] px-2.5 py-1.5 text-[11px] font-medium text-[#10B981] hover:border-[#10B981]"
+            >
+              <PlugZap className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Simulate USB DAC Plug-In</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void triggerUsbHotUnplug()}
+              className="flex items-center justify-center gap-1.5 rounded-[6px] border border-[#2B3342] bg-[#14181F] px-2.5 py-1.5 text-[11px] font-medium text-[#EF4444] hover:border-[#EF4444]"
+            >
+              <Unplug className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Simulate DAC Unplug (Safe Pause)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void triggerAlsaEbusy()}
+              className="flex items-center justify-center gap-1.5 rounded-[6px] border border-[#2B3342] bg-[#14181F] px-2.5 py-1.5 text-[11px] font-medium text-[#F59E0B] hover:border-[#F59E0B]"
+            >
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Simulate ALSA EBUSY</span>
+            </button>
+          </div>
         </div>
-        <div className="grid grid-cols-1 gap-1.5">
-          <button
-            type="button"
-            onClick={() => void triggerUsbPlugIn()}
-            className="flex items-center justify-center gap-1.5 rounded-[6px] border border-[#2B3342] bg-[#14181F] px-2.5 py-1.5 text-[11px] font-medium text-[#10B981] hover:border-[#10B981]"
-          >
-            <PlugZap className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>Simulate USB DAC Plug-In</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => void triggerUsbHotUnplug()}
-            className="flex items-center justify-center gap-1.5 rounded-[6px] border border-[#2B3342] bg-[#14181F] px-2.5 py-1.5 text-[11px] font-medium text-[#EF4444] hover:border-[#EF4444]"
-          >
-            <Unplug className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>Simulate DAC Unplug (Safe Pause)</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => void triggerAlsaEbusy()}
-            className="flex items-center justify-center gap-1.5 rounded-[6px] border border-[#2B3342] bg-[#14181F] px-2.5 py-1.5 text-[11px] font-medium text-[#F59E0B] hover:border-[#F59E0B]"
-          >
-            <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>Simulate ALSA EBUSY</span>
-          </button>
-        </div>
-      </div>
+      )}
     </aside>
   );
 }

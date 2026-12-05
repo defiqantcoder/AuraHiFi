@@ -72,11 +72,13 @@ export interface SignalPathStage {
 
 export type SignalPathErrorCode =
   | 'ALSA_EBUSY'
+  | 'ALSA_STREAM_ERROR'
   | 'DAC_HOT_UNPLUGGED'
   | 'UAC2_DSD_UNSUPPORTED'
   | 'RATE_LOCK_TIMEOUT'
   | 'MUSICBRAINZ_503_BACKOFF'
-  | 'RTKIT_DENIED';
+  | 'RTKIT_DENIED'
+  | 'SPATIAL_DSP_ERROR';
 
 export interface SignalPathError {
   code: SignalPathErrorCode;
@@ -2144,12 +2146,25 @@ export function isTauriRuntime(
 }
 
 /**
- * Factory returning TauriAudioBridge inside Tauri v2 on Ubuntu and MockAudioBridge in browser preview.
+ * Factory returning TauriAudioBridge inside Tauri v2 on Ubuntu and MockAudioBridge in non-production
+ * browser previews/tests. In production builds (`import.meta.env?.PROD`), missing Tauri IPC throws
+ * instead of silently falling back to simulated data.
  */
 export function createAudioBridge(
   globalObj?: Record<string, unknown>
 ): AudioBridge {
-  return isTauriRuntime(globalObj) ? new TauriAudioBridge() : new MockAudioBridge();
+  if (isTauriRuntime(globalObj)) {
+    return new TauriAudioBridge();
+  }
+  const isProd = Boolean(
+    (import.meta as unknown as { env?: { PROD?: boolean } })?.env?.PROD
+  );
+  if (isProd) {
+    throw new Error(
+      'Tauri IPC runtime (__TAURI_INTERNALS__) is unavailable in production; refusing to fall back to MockAudioBridge.'
+    );
+  }
+  return new MockAudioBridge();
 }
 
 export const audioBridge: AudioBridge = createAudioBridge();

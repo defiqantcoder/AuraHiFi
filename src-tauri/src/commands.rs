@@ -21,6 +21,79 @@ use crate::models::{
 use crate::state::{now_ms, synthesize_telemetry_frame, AppState, InnerState};
 use std::sync::Arc;
 
+fn ensure_simulation_allowed() -> Result<(), String> {
+    if cfg!(debug_assertions)
+        || std::env::var("AURAHIFI_ALLOW_SIMULATION").as_deref() == Ok("1")
+    {
+        Ok(())
+    } else {
+        Err("Hardware/network simulation commands are disabled in production builds.".into())
+    }
+}
+
+fn record_alsa_stream_error(guard: &mut InnerState, alsa_id: &str, err: String) {
+    let lower = err.to_ascii_lowercase();
+    let is_ebusy = lower.contains("ebusy") || lower.contains("busy");
+    guard.playback.status = PlaybackStatus::HaltedHardwareError;
+    guard.active_error = Some(if is_ebusy {
+        SignalPathError {
+            code: SignalPathErrorCode::AlsaEbusy,
+            title: "ALSA Device Busy (EBUSY)".into(),
+            message: format!("Another process holds exclusive access to {alsa_id}."),
+            technical_detail: err.clone(),
+            recovery_action_label: "Claim DAC Exclusively".into(),
+            retry_after_ms: None,
+            holding_pid: None,
+            holding_process_name: None,
+        }
+    } else {
+        SignalPathError {
+            code: SignalPathErrorCode::AlsaStreamError,
+            title: "ALSA Output Stream Error".into(),
+            message: format!("Failed to open ALSA hardware stream on {alsa_id}."),
+            technical_detail: err.clone(),
+            recovery_action_label: "Select Audio Device".into(),
+            retry_after_ms: None,
+            holding_pid: None,
+            holding_process_name: None,
+        }
+    });
+    if is_ebusy {
+        guard.emit_hardware_event(HardwareEvent::AlsaDeviceBusy {
+            timestamp_ms: now_ms(),
+            alsa_id: alsa_id.to_string(),
+            holding_process: "unknown".into(),
+            holding_pid: 0,
+            message: err,
+        });
+    }
+    let sp = guard.build_signal_path();
+    guard.emit_hardware_event(HardwareEvent::SignalPathChanged {
+        timestamp_ms: now_ms(),
+        integrity: sp.integrity,
+        summary: sp.summary_label,
+    });
+}
+
+fn record_spatial_dsp_error(guard: &mut InnerState, err: String) {
+    guard.active_error = Some(SignalPathError {
+        code: SignalPathErrorCode::SpatialDspError,
+        title: "Spatial DSP Configuration Error".into(),
+        message: "Failed to apply SOFA HRTF or Parametric EQ configuration.".into(),
+        technical_detail: err,
+        recovery_action_label: "Reset to SADIE D1 Default".into(),
+        retry_after_ms: None,
+        holding_pid: None,
+        holding_process_name: None,
+    });
+    let sp = guard.build_signal_path();
+    guard.emit_hardware_event(HardwareEvent::SignalPathChanged {
+        timestamp_ms: now_ms(),
+        integrity: sp.integrity,
+        summary: sp.summary_label,
+    });
+}
+
 #[tauri::command]
 pub async fn list_audio_devices(
     state: State<'_, AppState>,
@@ -110,14 +183,17 @@ pub async fn select_audio_device(
                     bit_depth: track.bit_depth,
                     channels: 2,
                 };
-                let _ = state.audio_engine.open_stream(
+                if let Err(err) = state.audio_engine.open_stream(
                     &alsa_id,
                     format,
                     exclusive,
                     131072,
                     Some(track.path),
-                );
-                state.audio_engine.set_playing(true);
+                ) {
+                    record_alsa_stream_error(&mut guard, &alsa_id, err);
+                } else {
+                    state.audio_engine.set_playing(true);
+                }
             }
         }
     }
@@ -257,7 +333,14 @@ pub async fn update_spatial_config(
 
     guard.spatial_dsp.set_sample_rate(sr);
     if let Err(err) = guard.spatial_dsp.apply_config(&cfg, rg_db, tp_dbtp) {
-        eprintln!("[AuraHiFi][SpatialDSP] Non-fatal SOFA/PEQ config warning: {err}");
+        record_spatial_dsp_error(&mut guard, err);
+        return Ok(guard.build_signal_path());
+    }
+    if matches!(
+        guard.active_error.as_ref().map(|e| e.code),
+        Some(SignalPathErrorCode::SpatialDspError)
+    ) {
+        guard.active_error = None;
     }
     guard.spatial_config = cfg;
 
@@ -293,11 +376,13 @@ pub async fn transport_command(
                     guard.playback.position_ms = 0;
                     guard.spatial_dsp.set_sample_rate(track.sample_rate_hz);
                     let cfg_clone = guard.spatial_config.clone();
-                    let _ = guard.spatial_dsp.apply_config(
+                    if let Err(err) = guard.spatial_dsp.apply_config(
                         &cfg_clone,
                         track.replay_gain_track_db,
                         track.true_peak_dbtp,
-                    );
+                    ) {
+                        record_spatial_dsp_error(&mut guard, err);
+                    }
                     let (locked, _) = guard.compute_volume_lock();
                     guard.playback.is_volume_locked = locked;
                     state.audio_engine.set_volume_locked(locked);
@@ -328,13 +413,16 @@ pub async fn transport_command(
                     bit_depth: track.bit_depth,
                     channels: 2,
                 };
-                let _ = state.audio_engine.open_stream(
+                if let Err(err) = state.audio_engine.open_stream(
                     &dev.alsa_id,
                     format,
                     guard.exclusive_mode,
                     131072,
                     Some(track.path),
-                );
+                ) {
+                    record_alsa_stream_error(&mut guard, &dev.alsa_id, err.clone());
+                    return Err(err);
+                }
             }
         }
         TransportCommand::Pause => {
@@ -380,13 +468,16 @@ pub async fn transport_command(
                             bit_depth: next_track.bit_depth,
                             channels: 2,
                         };
-                        let _ = state.audio_engine.open_stream(
+                        if let Err(err) = state.audio_engine.open_stream(
                             &dev.alsa_id,
                             format,
                             guard.exclusive_mode,
                             131072,
                             Some(next_track.path),
-                        );
+                        ) {
+                            record_alsa_stream_error(&mut guard, &dev.alsa_id, err.clone());
+                            return Err(err);
+                        }
                         state.audio_engine.set_playing(true);
                     }
                 }
@@ -427,13 +518,16 @@ pub async fn transport_command(
                             bit_depth: prev_track.bit_depth,
                             channels: 2,
                         };
-                        let _ = state.audio_engine.open_stream(
+                        if let Err(err) = state.audio_engine.open_stream(
                             &dev.alsa_id,
                             format,
                             guard.exclusive_mode,
                             131072,
                             Some(prev_track.path),
-                        );
+                        ) {
+                            record_alsa_stream_error(&mut guard, &dev.alsa_id, err.clone());
+                            return Err(err);
+                        }
                         state.audio_engine.set_playing(true);
                     }
                 }
@@ -711,13 +805,24 @@ pub async fn install_addon(
     id: String,
     approved_permissions: AddonPermissions,
 ) -> Result<InstalledAddon, String> {
-    let _ = state.addon_manager.toggle_enabled(&id, true).await;
+    if approved_permissions.wasi_enabled {
+        return Err("WASI filesystem/exec permissions cannot be approved for add-ons.".into());
+    }
+    state
+        .addon_manager
+        .set_approved_permissions(&id, approved_permissions.clone())
+        .await?;
     let mut guard = state.inner.write().await;
     let addon = guard
         .addons
         .iter_mut()
         .find(|a| a.id == id)
         .ok_or_else(|| format!("Add-on not found: {id}"))?;
+    if !addon.signature_verified && !cfg!(debug_assertions) {
+        return Err(format!(
+            "Add-on '{id}' is not cryptographically verified and cannot be installed in production."
+        ));
+    }
     addon.installed = true;
     addon.enabled = true;
     addon.permissions = approved_permissions;
@@ -1093,6 +1198,7 @@ pub async fn simulate_usb_dac_plug_in(
     state: State<'_, AppState>,
     auto_switch: bool,
 ) -> Result<SimulateDacPlugInResult, String> {
+    ensure_simulation_allowed()?;
     let mut guard = state.inner.write().await;
     let device = AudioDeviceInfo {
         alsa_id: "hw:CARD=ChordMojo2,DEV=0".into(),
@@ -1148,6 +1254,7 @@ pub async fn simulate_alsa_ebusy(
     holding_process: Option<String>,
     holding_pid: Option<u32>,
 ) -> Result<SignalPathState, String> {
+    ensure_simulation_allowed()?;
     let mut guard = state.inner.write().await;
     let proc_name = holding_process.unwrap_or_else(|| "pipewire".into());
     let pid = holding_pid.unwrap_or(2410);
@@ -1194,6 +1301,7 @@ pub async fn force_claim_dbus_reservation(
 pub async fn simulate_usb_dac_hot_unplug(
     state: State<'_, AppState>,
 ) -> Result<SignalPathState, String> {
+    ensure_simulation_allowed()?;
     let mut guard = state.inner.write().await;
     let (alsa_id, display_name) = guard
         .active_device()
@@ -1226,6 +1334,7 @@ pub async fn simulate_usb_dac_hot_unplug(
 pub async fn simulate_usb_dac_reconnect(
     state: State<'_, AppState>,
 ) -> Result<SignalPathState, String> {
+    ensure_simulation_allowed()?;
     let mut guard = state.inner.write().await;
     guard.active_error = None;
     guard.playback.status = PlaybackStatus::Paused;
@@ -1247,6 +1356,7 @@ pub async fn simulate_usb_dac_reconnect(
 pub async fn simulate_musicbrainz_503_backoff(
     state: State<'_, AppState>,
 ) -> Result<MusicBrainzBackoffResponse, String> {
+    ensure_simulation_allowed()?;
     let mut guard = state.inner.write().await;
     guard.mb_backoff_attempt = (guard.mb_backoff_attempt % 4) + 1;
     let attempt = guard.mb_backoff_attempt;

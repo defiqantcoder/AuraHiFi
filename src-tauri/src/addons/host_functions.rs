@@ -405,45 +405,73 @@ host_fn!(pub read_scoped_credential_fn(_ctx: HostContext; input: String) -> Stri
     Ok(res.to_string())
 });
 
-/// Create vector of Extism Functions to register with PluginBuilder.
-pub fn create_host_functions(ctx: Arc<HostContext>) -> Vec<Function> {
-    vec![
-        Function::new(
+/// Create vector of Extism Functions filtered strictly by `allowed_host_functions`.
+pub fn create_scoped_host_functions(
+    ctx: Arc<HostContext>,
+    allowed_host_functions: &[String],
+) -> Vec<Function> {
+    let mut funcs = Vec::new();
+    let is_allowed = |name: &str| allowed_host_functions.iter().any(|f| f == name);
+
+    if is_allowed("compute_chromaprint_fp") {
+        funcs.push(Function::new(
             "compute_chromaprint_fp",
             [PTR],
             [PTR],
             UserData::new((*ctx).clone()),
             compute_chromaprint_fp_fn,
-        ),
-        Function::new(
+        ));
+    }
+    if is_allowed("query_sqlite_vec") {
+        funcs.push(Function::new(
             "query_sqlite_vec",
             [PTR],
             [PTR],
             UserData::new((*ctx).clone()),
             query_sqlite_vec_fn,
-        ),
-        Function::new(
+        ));
+    }
+    if is_allowed("propose_tag_diff") {
+        funcs.push(Function::new(
             "propose_tag_diff",
             [PTR],
             [PTR],
             UserData::new((*ctx).clone()),
             propose_tag_diff_fn,
-        ),
-        Function::new(
+        ));
+    }
+    if is_allowed("save_lyrics_cache") {
+        funcs.push(Function::new(
             "save_lyrics_cache",
             [PTR],
             [PTR],
             UserData::new((*ctx).clone()),
             save_lyrics_cache_fn,
-        ),
-        Function::new(
+        ));
+    }
+    if is_allowed("read_scoped_credential") {
+        funcs.push(Function::new(
             "read_scoped_credential",
             [PTR],
             [PTR],
             UserData::new((*ctx).clone()),
             read_scoped_credential_fn,
-        ),
-    ]
+        ));
+    }
+
+    funcs
+}
+
+/// Create vector of all Extism Host Functions (used by security test harnesses).
+pub fn create_host_functions(ctx: Arc<HostContext>) -> Vec<Function> {
+    let all = vec![
+        "compute_chromaprint_fp".to_string(),
+        "query_sqlite_vec".to_string(),
+        "propose_tag_diff".to_string(),
+        "save_lyrics_cache".to_string(),
+        "read_scoped_credential".to_string(),
+    ];
+    create_scoped_host_functions(ctx, &all)
 }
 
 /// Applies user-approved tag diff to the target file on disk via Lofty and updates SQLite.

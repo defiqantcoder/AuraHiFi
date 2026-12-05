@@ -12,12 +12,15 @@ export function HardwareAlertBanner() {
   const triggerUsbReconnect = useAudioStore((s) => s.triggerUsbReconnect);
   const selectAudioDevice = useAudioStore((s) => s.selectAudioDevice);
   const setAudioMode = useAudioStore((s) => s.setAudioMode);
+  const toggleDrawer = useAudioStore((s) => s.toggleDrawer);
+  const spatialConfig = useAudioStore((s) => s.spatialConfig);
+  const updateSpatialConfig = useAudioStore((s) => s.updateSpatialConfig);
   const musicBrainzBackoff = useAudioStore((s) => s.musicBrainzBackoff);
 
   if (!signalPath) return null;
 
-  // Priority 1: Critical Hardware Fault (Danger Red)
-  if (signalPath.error && signalPath.integrity === 'error_halted') {
+  // Priority 1: Critical Hardware or DSP Fault (Danger Red)
+  if (signalPath.error) {
     const err = signalPath.error;
     return (
       <div
@@ -57,6 +60,32 @@ export function HardwareAlertBanner() {
                 className="inline-flex items-center gap-1.5 rounded-[8px] bg-[#10B981] px-3.5 py-2 text-xs font-semibold text-[#06130E] hover:bg-[#34D399]"
               >
                 <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
+                {err.recoveryActionLabel}
+              </button>
+            )}
+            {err.code === 'ALSA_STREAM_ERROR' && (
+              <button
+                type="button"
+                onClick={() => toggleDrawer('dac')}
+                className="inline-flex items-center gap-1.5 rounded-[8px] bg-[#10B981] px-3.5 py-2 text-xs font-semibold text-[#06130E] hover:bg-[#34D399]"
+              >
+                <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
+                {err.recoveryActionLabel}
+              </button>
+            )}
+            {err.code === 'SPATIAL_DSP_ERROR' && spatialConfig && (
+              <button
+                type="button"
+                onClick={() =>
+                  void updateSpatialConfig({
+                    ...spatialConfig,
+                    sofaProfileName: 'SADIE D1 Neutral (Default)',
+                    sofaFilePath: '/usr/share/aurahifi/sofa/sadie_d1_neutral_48k.sofa',
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-[8px] bg-[#38BDF8] px-3.5 py-2 text-xs font-semibold text-[#06121A] hover:bg-[#7DD3FC]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                 {err.recoveryActionLabel}
               </button>
             )}

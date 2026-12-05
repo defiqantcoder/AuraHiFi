@@ -95,8 +95,15 @@ impl DbusDeviceReservation {
         &self.bus_name
     }
 
-    /// Releases the well-known name so PipeWire can reclaim the USB DAC cleanly.
+    /// Releases the well-known name and removes the exported D-Bus object so PipeWire can reclaim
+    /// the USB DAC cleanly.
     pub async fn release(self) -> Result<(), String> {
+        let object_path = format!("/org/freedesktop/ReserveDevice1/Audio{}", self.card_index);
+        let _ = self
+            .connection
+            .object_server()
+            .remove::<AuraReserveObject, _>(object_path.as_str())
+            .await;
         let well_known = WellKnownName::try_from(self.bus_name.as_str())
             .map_err(|e| format!("Invalid D-Bus name {}: {e}", self.bus_name))?;
         self.connection

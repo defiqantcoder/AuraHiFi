@@ -202,20 +202,21 @@ pub fn synthesize_hrir_filter(
 }
 
 /// Parses and validates a custom `.sofa` file from disk (or falls back cleanly to SADIE D1
-/// if the requested path is the built-in default path).
+/// if the requested path is the built-in default sentinel path and not overridden on disk).
 ///
 /// Supports:
 /// 1. AES69-2015 NetCDF-4 / HDF5 `.sofa` binary containers (`\x89HDF\r\n\x1a\n` magic header).
-/// 2. AuraHiFi JSON `.sofa` HRIR test/custom profile descriptors.
+/// 2. AuraHiFi JSON `.sofa` HRIR descriptors (`SOFA\n{...}` or `{...}`).
 pub fn load_sofa_profile(
     path_str: &str,
     profile_name: &str,
 ) -> Result<SofaProfileMetadata, String> {
     let trimmed = path_str.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("sadie_d1")
+    let is_default_sentinel = trimmed.is_empty()
         || trimmed == "/usr/share/aurahifi/sofa/sadie_d1_neutral_48k.sofa"
-    {
+        || (trimmed.contains("sadie_d1") && !Path::new(trimmed).exists());
+
+    if is_default_sentinel {
         let mut meta = SofaProfileMetadata::sadie_d1_default();
         if !profile_name.trim().is_empty() {
             meta.profile_name = profile_name.trim().to_string();
@@ -229,12 +230,26 @@ pub fn load_sofa_profile(
     parse_sofa_bytes(&bytes, trimmed, profile_name)
 }
 
+/// Validates and parses the bundled `resources/sadie_d1.sofa` dataset.
+pub fn bundled_sadie_d1_profile() -> Result<SofaProfileMetadata, String> {
+    parse_sofa_bytes(
+        include_bytes!("../../resources/sadie_d1.sofa"),
+        "resources/sadie_d1.sofa",
+        "SADIE D1 Neutral (Default)",
+    )
+}
+
 /// Parses raw `.sofa` bytes (HDF5 AES69 container or JSON SOFA descriptor) into [`SofaProfileMetadata`].
 pub fn parse_sofa_bytes(
     bytes: &[u8],
     path_str: &str,
     profile_name: &str,
 ) -> Result<SofaProfileMetadata, String> {
+    if bytes.is_empty() {
+        return Err(format!(
+            "SOFA file '{path_str}' is empty (0 bytes); expected AES69-2015 HDF5 or SOFA JSON descriptor."
+        ));
+    }
     if bytes.len() < 16 {
         return Err(format!(
             "SOFA file '{path_str}' is too small ({} bytes); expected AES69 HDF5 header.",
@@ -275,26 +290,137 @@ pub fn parse_sofa_bytes(
         });
     }
 
-    // Also accept ASCII "SOFA" magic prefix used in lightweight test fixtures
-    if bytes.starts_with(b"SOFA") {
-        return Ok(SofaProfileMetadata {
-            profile_name: if profile_name.trim().is_empty() {
-                "Custom SOFA Profile".into()
-            } else {
-                profile_name.trim().to_string()
-            },
-            file_path: path_str.to_string(),
-            is_custom_file: true,
-            head_radius_meters: 0.091,
-            pinna_notch_depth: 0.27,
-            reference_sample_rate_hz: 48_000,
-            measurement_positions: 360,
-        });
+    // Parse AuraHiFi SOFA JSON descriptor (`SOFA\n{...}` or raw `{...}`)
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start();
+        let json_body = if let Some(rest) = trimmed.strip_prefix("SOFA") {
+            rest.trim_start()
+        } else {
+            trimmed
+        };
+
+        if json_body.starts_with('{') {
+            return parse_sofa_json_descriptor(json_body, path_str, profile_name);
+        }
     }
 
     Err(format!(
-        "Invalid SOFA file '{path_str}': missing AES69 HDF5 (\\x89HDF) signature."
+        "Invalid SOFA file '{path_str}': missing AES69 HDF5 (\\x89HDF) signature or valid SOFA JSON descriptor."
     ))
+}
+
+fn parse_sofa_json_descriptor(
+    json_body: &str,
+    path_str: &str,
+    profile_name: &str,
+) -> Result<SofaProfileMetadata, String> {
+    let doc: serde_json::Value = serde_json::from_str(json_body)
+        .map_err(|e| format!("Malformed SOFA JSON descriptor in '{path_str}': {e}"))?;
+
+    let obj = doc.as_object().ok_or_else(|| {
+        format!("Invalid SOFA descriptor in '{path_str}': top-level value must be a JSON object.")
+    })?;
+
+    if let Some(conventions) = obj.get("SOFAConventions").and_then(|v| v.as_str()) {
+        if conventions != "SimpleFreeFieldHRIR" && conventions != "GeneralFIR" {
+            return Err(format!(
+                "Unsupported SOFAConventions '{conventions}' in '{path_str}'; expected 'SimpleFreeFieldHRIR' or 'GeneralFIR'."
+            ));
+        }
+    }
+
+    let mut measurement_positions = 256_usize;
+    if let Some(dims) = obj.get("Dimensions") {
+        let dims_obj = dims.as_object().ok_or_else(|| {
+            format!("Invalid SOFA 'Dimensions' in '{path_str}': expected object with M, R, N.")
+        })?;
+
+        if let Some(r_val) = dims_obj.get("R").and_then(|v| v.as_u64()) {
+            if r_val != 2 {
+                return Err(format!(
+                    "Unsupported SOFA receiver dimension R={r_val} in '{path_str}': expected 2 ears for binaural rendering."
+                ));
+            }
+        }
+        if let Some(m_val) = dims_obj.get("M").and_then(|v| v.as_u64()) {
+            if m_val == 0 {
+                return Err(format!(
+                    "Invalid SOFA measurement dimension M=0 in '{path_str}': expected >= 1 emitter position."
+                ));
+            }
+            measurement_positions = m_val as usize;
+        }
+        if let Some(n_val) = dims_obj.get("N").and_then(|v| v.as_u64()) {
+            if n_val < 16 {
+                return Err(format!(
+                    "Invalid SOFA filter length dimension N={n_val} in '{path_str}': expected >= 16 taps."
+                ));
+            }
+        }
+    }
+
+    let reference_sample_rate_hz = match obj.get("Data.SamplingRate") {
+        Some(v) => {
+            let sr = v.as_f64().ok_or_else(|| {
+                format!("Invalid SOFA 'Data.SamplingRate' in '{path_str}': expected numeric Hz.")
+            })?;
+            if !sr.is_finite() || !(8_000.0..=384_000.0).contains(&sr) {
+                return Err(format!(
+                    "Unsupported SOFA Data.SamplingRate {sr} Hz in '{path_str}': expected 8000..=384000 Hz."
+                ));
+            }
+            sr.round() as u32
+        }
+        None => 48_000,
+    };
+
+    let head_radius_meters = match obj.get("head_radius_meters") {
+        Some(v) => {
+            let r = v.as_f64().ok_or_else(|| {
+                format!("Invalid 'head_radius_meters' in '{path_str}': expected number.")
+            })?;
+            if !r.is_finite() || !(0.05..=0.15).contains(&r) {
+                return Err(format!(
+                    "Out-of-range 'head_radius_meters' ({r}) in '{path_str}': expected 0.05..=0.15 m."
+                ));
+            }
+            r as f32
+        }
+        None => 0.0875,
+    };
+
+    let pinna_notch_depth = match obj.get("pinna_notch_depth") {
+        Some(v) => {
+            let p = v.as_f64().ok_or_else(|| {
+                format!("Invalid 'pinna_notch_depth' in '{path_str}': expected number.")
+            })?;
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err(format!(
+                    "Out-of-range 'pinna_notch_depth' ({p}) in '{path_str}': expected 0.0..=1.0."
+                ));
+            }
+            p as f32
+        }
+        None => 0.24,
+    };
+
+    let resolved_name = if !profile_name.trim().is_empty() {
+        profile_name.trim().to_string()
+    } else if let Some(title) = obj.get("Title").and_then(|v| v.as_str()) {
+        title.to_string()
+    } else {
+        "Custom SOFA Profile".to_string()
+    };
+
+    Ok(SofaProfileMetadata {
+        profile_name: resolved_name,
+        file_path: path_str.to_string(),
+        is_custom_file: !path_str.contains("sadie_d1"),
+        head_radius_meters,
+        pinna_notch_depth,
+        reference_sample_rate_hz,
+        measurement_positions,
+    })
 }
 
 /// Real-time zero-allocation SOFA HRTF binaural convolver.
@@ -580,5 +706,50 @@ mod tests {
             left_energy > right_energy,
             "Left-hemisphere Atmos sources must yield higher binaural energy in left ear"
         );
+    }
+
+    #[test]
+    fn bundled_sadie_d1_sofa_parses_and_validates_dimensions() {
+        let meta = bundled_sadie_d1_profile().expect("bundled sadie_d1.sofa must parse cleanly");
+        assert!(!meta.is_custom_file);
+        assert_eq!(meta.reference_sample_rate_hz, 48_000);
+        assert_eq!(meta.measurement_positions, 256);
+        assert!((meta.head_radius_meters - 0.0875).abs() < 1e-5);
+        assert!((meta.pinna_notch_depth - 0.24).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sofa_parser_reports_clear_errors_for_empty_or_mismatched_dimensions() {
+        let empty_err = parse_sofa_bytes(&[], "empty.sofa", "").unwrap_err();
+        assert!(empty_err.contains("empty"));
+
+        let bad_r = br#"SOFA
+        {"SOFAConventions":"SimpleFreeFieldHRIR","Dimensions":{"M":128,"R":1,"N":32},"Data.SamplingRate":48000}"#;
+        let r_err = parse_sofa_bytes(bad_r, "mono.sofa", "").unwrap_err();
+        assert!(r_err.contains("R=1"));
+
+        let bad_m = br#"SOFA
+        {"SOFAConventions":"SimpleFreeFieldHRIR","Dimensions":{"M":0,"R":2,"N":32},"Data.SamplingRate":48000}"#;
+        assert!(parse_sofa_bytes(bad_m, "zero_m.sofa", "").is_err());
+
+        let bad_n = br#"SOFA
+        {"SOFAConventions":"SimpleFreeFieldHRIR","Dimensions":{"M":64,"R":2,"N":4},"Data.SamplingRate":48000}"#;
+        assert!(parse_sofa_bytes(bad_n, "short_n.sofa", "").is_err());
+
+        let bad_sr = br#"SOFA
+        {"SOFAConventions":"SimpleFreeFieldHRIR","Dimensions":{"M":64,"R":2,"N":32},"Data.SamplingRate":1000}"#;
+        assert!(parse_sofa_bytes(bad_sr, "bad_sr.sofa", "").is_err());
+
+        let bad_conv = br#"SOFA
+        {"SOFAConventions":"UnsupportedConvention","Dimensions":{"M":64,"R":2,"N":32},"Data.SamplingRate":48000}"#;
+        assert!(parse_sofa_bytes(bad_conv, "bad_conv.sofa", "").is_err());
+    }
+
+    #[test]
+    fn load_sofa_profile_falls_back_cleanly_for_default_sentinel_paths() {
+        let meta = load_sofa_profile("/usr/share/aurahifi/sofa/sadie_d1_neutral_48k.sofa", "")
+            .expect("sentinel path falls back to embedded SADIE D1");
+        assert!(!meta.is_custom_file);
+        assert_eq!(meta.reference_sample_rate_hz, 48_000);
     }
 }

@@ -1,4 +1,4 @@
-import { CheckCircle2, Cpu, Globe, Lock, ShieldCheck, Terminal, X } from 'lucide-react';
+import { CheckCircle2, Cpu, Globe, Lock, ShieldAlert, ShieldCheck, Terminal, X } from 'lucide-react';
 import type { AddonCatalogItem } from '../../lib/audioBridge';
 
 interface PermissionAuditModalProps {
@@ -53,12 +53,23 @@ export function PermissionAuditModal({
         </div>
 
         {/* Cryptographic Verification */}
-        <div className="mt-4 space-y-2.5 rounded-[10px] border border-[#10B981]/35 bg-[#0B0D10] p-3.5 text-xs">
+        <div
+          className={`mt-4 space-y-2.5 rounded-[10px] border bg-[#0B0D10] p-3.5 text-xs ${
+            addon.signatureVerified ? 'border-[#10B981]/35' : 'border-[#EF4444]/55'
+          }`}
+        >
           <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-[#10B981]">
-              <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-              Ed25519 Signature Verified
-            </span>
+            {addon.signatureVerified ? (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#10B981]">
+                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                Ed25519 Signature Verified
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#EF4444]">
+                <ShieldAlert className="h-4 w-4" aria-hidden="true" />
+                Unverified / Invalid Ed25519 Signature
+              </span>
+            )}
             <span className="mono-telemetry text-[11px] text-[#F2F4F8]">{addon.signerKeyId}</span>
           </div>
           <div className="flex items-center justify-between gap-3 border-t border-[#2B3342] pt-2">
@@ -134,9 +145,9 @@ export function PermissionAuditModal({
           </button>
           <button
             type="button"
-            disabled={installing}
+            disabled={installing || !addon.signatureVerified || addon.permissions.wasiEnabled}
             onClick={onApprove}
-            className="rounded-[8px] bg-[#10B981] px-4 py-2 text-xs font-semibold text-[#06130E] hover:bg-[#34D399]"
+            className="rounded-[8px] bg-[#10B981] px-4 py-2 text-xs font-semibold text-[#06130E] hover:bg-[#34D399] disabled:cursor-not-allowed disabled:opacity-50"
           >
             {installing ? 'Verifying & Mounting Wasm...' : 'Approve & Install Add-On'}
           </button>

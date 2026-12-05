@@ -250,6 +250,124 @@ impl ParametricEqProcessor {
     }
 }
 
+/// Single frequency/gain point on an AutoEQ target curve (e.g. Harman Over-Ear 2018).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TargetCurvePoint {
+    pub frequency_hz: f64,
+    pub gain_db: f64,
+}
+
+/// Parsed AutoEQ frequency-response target curve loaded from CSV.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetCurve {
+    pub name: String,
+    pub points: Vec<TargetCurvePoint>,
+}
+
+/// Parses an AutoEQ target curve CSV (`frequency,raw` or `frequency,db`) into a validated [`TargetCurve`].
+///
+/// Rejects empty inputs, header-only files, non-numeric or non-finite values, out-of-range
+/// frequencies (`<= 0 Hz` or `> 24000 Hz`), and non-increasing frequency rows.
+pub fn parse_target_curve_csv(name: &str, csv_text: &str) -> Result<TargetCurve, String> {
+    if csv_text.trim().is_empty() {
+        return Err(format!("Target curve CSV '{name}' is empty."));
+    }
+
+    let mut points = Vec::new();
+    let mut prev_freq: Option<f64> = None;
+
+    for (line_idx, raw_line) in csv_text.lines().enumerate() {
+        let line_num = line_idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        let cols: Vec<&str> = line.split(',').map(|c| c.trim()).collect();
+        if cols.len() != 2 {
+            return Err(format!(
+                "Malformed target curve CSV '{name}' at line {line_num}: expected 2 columns, found {}.",
+                cols.len()
+            ));
+        }
+
+        // Allow standard AutoEQ CSV header on the first non-empty/non-comment row.
+        if points.is_empty()
+            && prev_freq.is_none()
+            && cols[0].eq_ignore_ascii_case("frequency")
+            && (cols[1].eq_ignore_ascii_case("raw")
+                || cols[1].eq_ignore_ascii_case("db")
+                || cols[1].eq_ignore_ascii_case("gain_db"))
+        {
+            continue;
+        }
+
+        let freq: f64 = cols[0].parse().map_err(|_| {
+            format!(
+                "Malformed frequency '{}' in target curve CSV '{name}' at line {line_num}.",
+                cols[0]
+            )
+        })?;
+        let gain_db: f64 = cols[1].parse().map_err(|_| {
+            format!(
+                "Malformed dB value '{}' in target curve CSV '{name}' at line {line_num}.",
+                cols[1]
+            )
+        })?;
+
+        if !freq.is_finite() || freq <= 0.0 || freq > 24_000.0 {
+            return Err(format!(
+                "Out-of-range frequency {freq} Hz in target curve CSV '{name}' at line {line_num}."
+            ));
+        }
+        if !gain_db.is_finite() || !(-30.0..=30.0).contains(&gain_db) {
+            return Err(format!(
+                "Out-of-range gain {gain_db} dB in target curve CSV '{name}' at line {line_num}."
+            ));
+        }
+        if let Some(prev) = prev_freq {
+            if freq <= prev {
+                return Err(format!(
+                    "Non-increasing frequency {freq} Hz (previous {prev} Hz) in target curve CSV '{name}' at line {line_num}."
+                ));
+            }
+        }
+
+        prev_freq = Some(freq);
+        points.push(TargetCurvePoint {
+            frequency_hz: freq,
+            gain_db,
+        });
+    }
+
+    if points.len() < 2 {
+        return Err(format!(
+            "Target curve CSV '{name}' must contain at least 2 valid frequency/dB rows (found {}).",
+            points.len()
+        ));
+    }
+
+    Ok(TargetCurve {
+        name: name.to_string(),
+        points,
+    })
+}
+
+/// Loads and validates a target curve CSV file from disk.
+pub fn load_target_curve_csv(path: &std::path::Path, name: &str) -> Result<TargetCurve, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read target curve CSV '{}': {e}", path.display()))?;
+    parse_target_curve_csv(name, &text)
+}
+
+/// Returns the bundled Harman Over-Ear 2018 target curve from `resources/autoeq/harman2018.csv`.
+pub fn harman_2018_target_curve() -> Result<TargetCurve, String> {
+    parse_target_curve_csv(
+        "Harman Over-Ear 2018",
+        include_str!("../../resources/autoeq/harman2018.csv"),
+    )
+}
+
 /// Parsed AutoEQ preset containing preamp gain and up to 10 parametric bands.
 #[derive(Debug, Clone)]
 pub struct AutoEqPreset {
@@ -268,10 +386,15 @@ pub struct AutoEqPreset {
 /// Filter 3: ON HSC Fc 10000 Hz Gain -1.5 dB Q 0.71
 /// ```
 pub fn parse_autoeq_parametric_txt(name: &str, text: &str) -> Result<AutoEqPreset, String> {
+    if text.trim().is_empty() {
+        return Err(format!("AutoEQ preset '{name}' is empty."));
+    }
+
     let mut preamp_gain_db = 0.0_f64;
     let mut bands = Vec::with_capacity(MAX_PEQ_BANDS);
 
-    for raw_line in text.lines() {
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let line_num = line_idx + 1;
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -283,19 +406,30 @@ pub fn parse_autoeq_parametric_txt(name: &str, text: &str) -> Result<AutoEqPrese
                 .trim_end_matches("dB")
                 .trim_end_matches("db")
                 .trim();
-            if let Ok(val) = num_str.parse::<f64>() {
-                preamp_gain_db = val.clamp(-24.0, 12.0);
+            let val: f64 = num_str.parse().map_err(|_| {
+                format!("Malformed AutoEQ Preamp value '{num_str}' at line {line_num}.")
+            })?;
+            if !val.is_finite() {
+                return Err(format!(
+                    "Non-finite AutoEQ Preamp value at line {line_num}."
+                ));
             }
+            preamp_gain_db = val.clamp(-24.0, 12.0);
             continue;
         }
 
         if line.starts_with("Filter") && bands.len() < MAX_PEQ_BANDS {
             let Some((_, rhs)) = line.split_once(':') else {
-                continue;
+                return Err(format!(
+                    "Malformed AutoEQ Filter line {line_num}: missing ':' separator."
+                ));
             };
             let tokens: Vec<&str> = rhs.split_whitespace().collect();
             if tokens.len() < 8 {
-                continue;
+                return Err(format!(
+                    "Malformed AutoEQ Filter line {line_num}: expected at least 8 tokens, found {}.",
+                    tokens.len()
+                ));
             }
 
             let enabled = tokens[0].eq_ignore_ascii_case("ON");
@@ -305,29 +439,56 @@ pub fn parse_autoeq_parametric_txt(name: &str, text: &str) -> Result<AutoEqPrese
                 _ => PeqFilterType::Peaking,
             };
 
-            let mut freq_hz = 1000.0_f64;
-            let mut gain_db = 0.0_f64;
-            let mut q_factor = 1.41_f64;
+            let mut freq_hz: Option<f64> = None;
+            let mut gain_db: Option<f64> = None;
+            let mut q_factor: Option<f64> = None;
 
             let mut i = 2;
             while i < tokens.len() {
                 match tokens[i].to_ascii_uppercase().as_str() {
                     "FC" if i + 1 < tokens.len() => {
-                        if let Ok(v) = tokens[i + 1].parse::<f64>() {
-                            freq_hz = v;
+                        let v: f64 = tokens[i + 1].parse().map_err(|_| {
+                            format!(
+                                "Malformed AutoEQ Filter Fc '{}' at line {line_num}.",
+                                tokens[i + 1]
+                            )
+                        })?;
+                        if !v.is_finite() || v <= 0.0 {
+                            return Err(format!(
+                                "Invalid AutoEQ Filter Fc '{v}' at line {line_num}."
+                            ));
                         }
+                        freq_hz = Some(v);
                         i += 2;
                     }
                     "GAIN" if i + 1 < tokens.len() => {
-                        if let Ok(v) = tokens[i + 1].parse::<f64>() {
-                            gain_db = v;
+                        let v: f64 = tokens[i + 1].parse().map_err(|_| {
+                            format!(
+                                "Malformed AutoEQ Filter Gain '{}' at line {line_num}.",
+                                tokens[i + 1]
+                            )
+                        })?;
+                        if !v.is_finite() {
+                            return Err(format!(
+                                "Non-finite AutoEQ Filter Gain at line {line_num}."
+                            ));
                         }
+                        gain_db = Some(v);
                         i += 2;
                     }
                     "Q" if i + 1 < tokens.len() => {
-                        if let Ok(v) = tokens[i + 1].parse::<f64>() {
-                            q_factor = v;
+                        let v: f64 = tokens[i + 1].parse().map_err(|_| {
+                            format!(
+                                "Malformed AutoEQ Filter Q '{}' at line {line_num}.",
+                                tokens[i + 1]
+                            )
+                        })?;
+                        if !v.is_finite() || v <= 0.0 {
+                            return Err(format!(
+                                "Invalid AutoEQ Filter Q '{v}' at line {line_num}."
+                            ));
                         }
+                        q_factor = Some(v);
                         i += 2;
                     }
                     _ => {
@@ -335,6 +496,16 @@ pub fn parse_autoeq_parametric_txt(name: &str, text: &str) -> Result<AutoEqPrese
                     }
                 }
             }
+
+            let freq_hz = freq_hz.ok_or_else(|| {
+                format!("AutoEQ Filter line {line_num} is missing 'Fc <Hz>' parameter.")
+            })?;
+            let gain_db = gain_db.ok_or_else(|| {
+                format!("AutoEQ Filter line {line_num} is missing 'Gain <dB>' parameter.")
+            })?;
+            let q_factor = q_factor.ok_or_else(|| {
+                format!("AutoEQ Filter line {line_num} is missing 'Q <val>' parameter.")
+            })?;
 
             let band_idx = bands.len() + 1;
             bands.push(PeqBand {
@@ -479,5 +650,80 @@ mod tests {
             ratio > 1.75 && ratio < 2.15,
             "Expected ~2.0x boost at 1 kHz for +6 dB PEQ, got {ratio:.3}"
         );
+    }
+
+    #[test]
+    fn bundled_harman_2018_csv_loads_and_has_expected_target_shape() {
+        let curve = harman_2018_target_curve().expect("bundled harman2018.csv must parse cleanly");
+        assert!(
+            curve.points.len() >= 20,
+            "Expected at least 20 frequency points, got {}",
+            curve.points.len()
+        );
+        assert_eq!(curve.points.first().unwrap().frequency_hz, 20.0);
+        assert_eq!(curve.points.last().unwrap().frequency_hz, 20000.0);
+
+        // Verify strictly monotonic frequencies and finite dB values
+        for win in curve.points.windows(2) {
+            assert!(win[1].frequency_hz > win[0].frequency_hz);
+            assert!(win[0].gain_db.is_finite() && win[1].gain_db.is_finite());
+        }
+
+        // Harman Over-Ear 2018 characteristics: positive sub-bass shelf and ~3 kHz pinna gain peak
+        let bass_31 = curve
+            .points
+            .iter()
+            .find(|p| (p.frequency_hz - 31.5).abs() < 1.0)
+            .expect("31.5 Hz point");
+        let pinna_3k = curve
+            .points
+            .iter()
+            .find(|p| (p.frequency_hz - 3000.0).abs() < 1.0)
+            .expect("3000 Hz point");
+        assert!(bass_31.gain_db > 5.0);
+        assert!(pinna_3k.gain_db > 5.5);
+    }
+
+    #[test]
+    fn target_curve_csv_parser_rejects_empty_and_malformed_inputs() {
+        assert!(parse_target_curve_csv("empty", "").is_err());
+        assert!(parse_target_curve_csv("whitespace", "   \n  \n").is_err());
+        assert!(parse_target_curve_csv("header_only", "frequency,raw\n").is_err());
+        assert!(parse_target_curve_csv("single_row", "frequency,raw\n100.0,0.0\n").is_err());
+        assert!(parse_target_curve_csv("bad_cols", "frequency,raw\n100.0\n200.0,0.0\n").is_err());
+        assert!(parse_target_curve_csv("bad_num", "frequency,raw\n100.0,abc\n200.0,0.0\n").is_err());
+        assert!(parse_target_curve_csv("nan_val", "frequency,raw\n100.0,NaN\n200.0,0.0\n").is_err());
+        assert!(parse_target_curve_csv("zero_freq", "frequency,raw\n0.0,0.0\n200.0,0.0\n").is_err());
+        assert!(parse_target_curve_csv(
+            "non_monotonic",
+            "frequency,raw\n1000.0,0.0\n500.0,1.0\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn autoeq_parametric_txt_rejects_empty_and_malformed_rows() {
+        assert!(parse_autoeq_parametric_txt("empty", "").is_err());
+        assert!(parse_autoeq_parametric_txt("comments_only", "# just a comment\n").is_err());
+        assert!(parse_autoeq_parametric_txt(
+            "bad_preamp",
+            "Preamp: not_a_number dB\nFilter 1: ON PK Fc 1000 Hz Gain 2.0 dB Q 1.0"
+        )
+        .is_err());
+        assert!(parse_autoeq_parametric_txt(
+            "short_filter",
+            "Preamp: -3.0 dB\nFilter 1: ON PK Fc 1000"
+        )
+        .is_err());
+        assert!(parse_autoeq_parametric_txt(
+            "bad_fc",
+            "Preamp: -3.0 dB\nFilter 1: ON PK Fc abc Hz Gain 2.0 dB Q 1.0"
+        )
+        .is_err());
+        assert!(parse_autoeq_parametric_txt(
+            "missing_q",
+            "Preamp: -3.0 dB\nFilter 1: ON PK Fc 1000 Hz Gain 2.0 dB"
+        )
+        .is_err());
     }
 }

@@ -57,6 +57,9 @@ sudo apt-get update && sudo apt-get install -y \
 npm install
 npm run build
 
+# Build and sync first-party WebAssembly add-ons into src-tauri/addons/dist/
+./scripts/build-addons.sh
+
 # Compile the release .deb package
 npx tauri build --bundles deb
 
@@ -180,3 +183,36 @@ Lossless and high-resolution networked audio streaming from AuraHiFi's bit-perfe
 - **Lossless Network Endpoints**: Bit-perfect streaming over local Wi-Fi / Ethernet to dedicated streamers, UPnP/DLNA renderers, and remote PipeWire/Linux nodes.
 - **Multi-Protocol Casting**: Modular support for major network casting standards, including AirPlay 2, Google Cast / Chromecast Audio, and DLNA/UPnP.
 - **Synchronized Multi-Room Zones**: Independent or grouped playback zones with per-device volume offset and DSP profile preservation.
+
+---
+
+## Development & Verification
+
+### Frontend Checks
+```bash
+npm run typecheck
+npm test
+npm run build
+```
+
+### Rust & Security Audits
+```bash
+# Build & sync first-party Wasm add-ons + adversarial test fixture
+./scripts/build-addons.sh
+
+# Format, lint, and run workspace tests
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Run Tauri capability/CSP and Extism Wasm sandbox security suites
+cargo test --test tauri_security_audit --release
+cargo test --test addon_sandbox_security --release
+cargo deny check
+```
+
+### Bundled Runtime Resources
+- `src-tauri/resources/autoeq/harman2018.csv` — Harman Over-Ear 2018 target curve (`frequency,raw`).
+- `src-tauri/resources/sadie_d1.sofa` — SADIE II D1 Neutral 48 kHz SOFA HRTF descriptor.
+- `src-tauri/resources/libphonon.so` — Phonon spatial runtime library.
+- `src-tauri/addons/dist/` — Signed first-party Wasm add-ons (`lyrics-art`, `metadata-enricher`, `smart-playlists`).

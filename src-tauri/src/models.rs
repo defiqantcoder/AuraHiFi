@@ -98,11 +98,13 @@ pub struct SignalPathStage {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SignalPathErrorCode {
     AlsaEbusy,
+    AlsaStreamError,
     DacHotUnplugged,
     Uac2DsdUnsupported,
     RateLockTimeout,
     Musicbrainz503Backoff,
     RtkitDenied,
+    SpatialDspError,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

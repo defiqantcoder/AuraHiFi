@@ -9,7 +9,7 @@ use tokio::sync::RwLock;
 use crate::library::db::LibraryDb;
 use crate::models::{AddonCatalogItem, AddonPermissions, TrackSummary};
 
-use super::host_functions::{create_host_functions, HostContext};
+use super::host_functions::{create_scoped_host_functions, HostContext};
 use super::manifest::AddonManifest;
 use super::verifier::{verify_addon, VerificationReport};
 
@@ -20,6 +20,7 @@ pub struct LoadedAddon {
     pub enabled: bool,
     pub installed: bool,
     pub verification: VerificationReport,
+    pub approved_permissions: Option<AddonPermissions>,
 }
 
 pub struct AddonManager {
@@ -118,6 +119,7 @@ impl AddonManager {
             enabled: true,
             installed: true,
             verification,
+            approved_permissions: None,
         };
 
         let mut guard = self.addons.write().await;
@@ -210,6 +212,30 @@ impl AddonManager {
         Ok(enabled)
     }
 
+    /// Stores user-approved capability permissions from PermissionAuditModal before execution.
+    pub async fn set_approved_permissions(
+        &self,
+        id: &str,
+        perms: AddonPermissions,
+    ) -> Result<(), String> {
+        if perms.wasi_enabled {
+            return Err("WASI filesystem/exec permissions cannot be approved for add-ons".into());
+        }
+        let mut guard = self.addons.write().await;
+        if let Some(addon) = guard.get_mut(id) {
+            if !addon.verification.verified && !addon.verification.developer_bypass {
+                return Err(format!(
+                    "Add-on '{}' failed cryptographic verification and cannot be installed",
+                    id
+                ));
+            }
+            addon.installed = true;
+            addon.enabled = true;
+            addon.approved_permissions = Some(perms);
+        }
+        Ok(())
+    }
+
     /// Execute an action in the sandboxed Extism Wasm module.
     pub async fn run_action(
         &self,
@@ -217,20 +243,76 @@ impl AddonManager {
         action: &str,
         payload_json: &str,
     ) -> Result<String, String> {
-        let (wasm_bytes, allowed_hosts, max_memory_mb) = {
+        let (wasm_bytes, allowed_hosts, allowed_host_functions, max_memory_mb, timeout_ms) = {
             let guard = self.addons.read().await;
             let loaded = guard
                 .get(addon_id)
                 .ok_or_else(|| format!("Add-on '{addon_id}' is not installed"))?;
 
+            if !loaded.installed {
+                return Err(format!("Add-on '{addon_id}' is not installed"));
+            }
             if !loaded.enabled {
                 return Err(format!("Add-on '{addon_id}' is disabled by user policy"));
             }
+            if !loaded.verification.verified && !loaded.verification.developer_bypass {
+                return Err(format!(
+                    "Add-on '{addon_id}' failed cryptographic verification and is blocked"
+                ));
+            }
+            if loaded.manifest.wasi {
+                return Err(format!(
+                    "Add-on '{addon_id}' requests forbidden WASI access and is blocked"
+                ));
+            }
+
+            let (hosts, funcs, mem_mb, cpu_ms) = if let Some(ref approved) =
+                loaded.approved_permissions
+            {
+                if approved.wasi_enabled {
+                    return Err(format!(
+                        "Add-on '{addon_id}' has forbidden wasi_enabled=true in approved permissions"
+                    ));
+                }
+                let hosts: Vec<String> = loaded
+                    .manifest
+                    .allowed_hosts
+                    .iter()
+                    .filter(|h| !h.contains('*') && approved.allowed_hosts.contains(h))
+                    .cloned()
+                    .collect();
+                let funcs: Vec<String> = loaded
+                    .manifest
+                    .host_functions
+                    .iter()
+                    .filter(|f| approved.host_functions.contains(f))
+                    .cloned()
+                    .collect();
+                let mem_mb = loaded.manifest.max_memory_mb.min(approved.max_memory_mb);
+                let cpu_ms = approved.max_cpu_ms_per_call.clamp(100, 10_000);
+                (hosts, funcs, mem_mb, cpu_ms)
+            } else {
+                let hosts: Vec<String> = loaded
+                    .manifest
+                    .allowed_hosts
+                    .iter()
+                    .filter(|h| !h.contains('*'))
+                    .cloned()
+                    .collect();
+                (
+                    hosts,
+                    loaded.manifest.host_functions.clone(),
+                    loaded.manifest.max_memory_mb,
+                    3000,
+                )
+            };
 
             (
                 loaded.wasm_bytes.clone(),
-                loaded.manifest.allowed_hosts.clone(),
-                loaded.manifest.max_memory_mb,
+                hosts,
+                funcs,
+                mem_mb,
+                cpu_ms as u64,
             )
         };
 
@@ -241,13 +323,13 @@ impl AddonManager {
             manifest = manifest.with_allowed_host(host);
         }
 
-        // Enforce deterministic memory page cap and 3-second timeout DoS defense
+        // Enforce deterministic memory page cap and timeout DoS defense
         let max_pages = (((max_memory_mb as u64) * 1024 * 1024) / 65536).min(2048) as u32;
         manifest = manifest
             .with_memory_max(max_pages.max(16))
-            .with_timeout(std::time::Duration::from_millis(3000));
+            .with_timeout(std::time::Duration::from_millis(timeout_ms));
 
-        let functions = create_host_functions(self.ctx.clone());
+        let functions = create_scoped_host_functions(self.ctx.clone(), &allowed_host_functions);
 
         // Build plugin with WASI disabled, CPU fuel limit (100M instructions), and strict sandboxing
         let mut plugin = PluginBuilder::new(manifest)

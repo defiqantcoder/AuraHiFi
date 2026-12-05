@@ -394,6 +394,11 @@ pub fn spawn_udev_monitor(app_state: AppState) {
                                     // Immediately halt real-time audio engine & zero buffers — zero leak to laptop speakers
                                     app_state.audio_engine.signal_unplug_halt();
                                     guard.playback.status = PlaybackStatus::Paused;
+                                    if let Some(prev_res) = guard.dbus_reservation.take() {
+                                        tokio::spawn(async move {
+                                            let _ = prev_res.release().await;
+                                        });
+                                    }
                                     let display_name = guard
                                         .devices
                                         .iter()
@@ -425,6 +430,12 @@ pub fn spawn_udev_monitor(app_state: AppState) {
                                             ),
                                         },
                                     );
+                                    let sp = guard.build_signal_path();
+                                    guard.emit_hardware_event(HardwareEvent::SignalPathChanged {
+                                        timestamp_ms: now_ms(),
+                                        integrity: sp.integrity,
+                                        summary: sp.summary_label,
+                                    });
                                 }
                             }
                         }
@@ -484,7 +495,7 @@ pub fn spawn_udev_monitor(app_state: AppState) {
                             }
                         }
 
-                        if !live_devices.is_empty() {
+                        if has_remove || !live_devices.is_empty() {
                             guard.devices = live_devices;
                         }
                     });

@@ -154,7 +154,11 @@ export class TauriAudioBridge implements AudioBridge {
           onProgress: channel,
         });
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (active) {
+          console.error('[TauriAudioBridge] subscribe_scan_progress failed:', err);
+        }
+      });
 
     return () => {
       active = false;
@@ -249,8 +253,10 @@ export class TauriAudioBridge implements AudioBridge {
           await invoke<void>('unsubscribe_telemetry', { subscriptionId });
         }
       })
-      .catch(() => {
-        // Subscription cleanup if Tauri runtime tears down during window unload
+      .catch((err) => {
+        if (active) {
+          console.error('[TauriAudioBridge] subscribe_telemetry failed:', err);
+        }
       });
 
     return () => {
@@ -285,8 +291,10 @@ export class TauriAudioBridge implements AudioBridge {
           await invoke<void>('unsubscribe_hardware_events', { subscriptionId });
         }
       })
-      .catch(() => {
-        // Subscription cleanup if Tauri runtime tears down during window unload
+      .catch((err) => {
+        if (active) {
+          console.error('[TauriAudioBridge] subscribe_hardware_events failed:', err);
+        }
       });
 
     return () => {

@@ -3,13 +3,198 @@
 //! Exposes `org.mpris.MediaPlayer2.AuraHiFi` on the user session D-Bus so GNOME Shell,
 //! media keys, and lock-screen controls drive `AppState` playback cleanly.
 
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
 use mpris_server::{
     zbus, LoopStatus, Metadata, PlaybackRate, PlaybackStatus as MprisPlaybackStatus,
     PlayerInterface, RootInterface, Server, Time, TrackId, Volume,
 };
 
-use crate::models::{HardwareEvent, PlaybackStatus};
-use crate::state::{now_ms, AppState};
+use crate::audio::alsa_output::StreamFormat;
+use crate::models::{HardwareEvent, PlaybackStatus, TrackSummary};
+use crate::state::{now_ms, AppState, InnerState};
+
+/// Maps internal [`PlaybackStatus`] to MPRIS2 `PlaybackStatus`.
+pub fn map_playback_status(status: PlaybackStatus) -> MprisPlaybackStatus {
+    match status {
+        PlaybackStatus::Playing => MprisPlaybackStatus::Playing,
+        PlaybackStatus::Paused | PlaybackStatus::Buffering => MprisPlaybackStatus::Paused,
+        PlaybackStatus::Stopped | PlaybackStatus::HaltedHardwareError => {
+            MprisPlaybackStatus::Stopped
+        }
+    }
+}
+
+/// Maps AuraHiFi `repeat_mode` (`"off"`, `"all"`, `"one"`) to MPRIS2 `LoopStatus`.
+pub fn map_loop_status(repeat_mode: &str) -> LoopStatus {
+    match repeat_mode {
+        "one" => LoopStatus::Track,
+        "all" => LoopStatus::Playlist,
+        _ => LoopStatus::None,
+    }
+}
+
+/// Maps MPRIS2 `LoopStatus` back to AuraHiFi `repeat_mode`.
+pub fn loop_status_to_repeat_mode(loop_status: LoopStatus) -> &'static str {
+    match loop_status {
+        LoopStatus::Track => "one",
+        LoopStatus::Playlist => "all",
+        LoopStatus::None => "off",
+    }
+}
+
+/// Computes a clamped seek position in milliseconds given a relative `delta_ms`.
+pub fn compute_seek_position_ms(current_ms: u64, duration_ms: u64, delta_ms: i64) -> u64 {
+    (current_ms as i64)
+        .saturating_add(delta_ms)
+        .clamp(0, duration_ms as i64) as u64
+}
+
+/// Computes the next or previous track index with wrap-around.
+pub fn compute_step_track_index(current_idx: usize, len: usize, forward: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let idx = current_idx % len;
+    if forward {
+        Some((idx + 1) % len)
+    } else {
+        Some((idx + len - 1) % len)
+    }
+}
+
+/// Resolves an MPRIS `mpris:artUrl` URI for a track from either an explicit URI or a sidecar
+/// cover file (`cover.jpg`, `cover.png`, `folder.jpg`, `folder.png`) next to `track.path`.
+pub fn resolve_track_art_url(track: &TrackSummary) -> Option<String> {
+    let theme = track.artwork_theme.trim();
+    if theme.starts_with("file://")
+        || theme.starts_with("http://")
+        || theme.starts_with("https://")
+    {
+        return Some(theme.to_string());
+    }
+
+    let parent = Path::new(&track.path).parent()?;
+    for candidate in ["cover.jpg", "cover.png", "folder.jpg", "folder.png"] {
+        let img = parent.join(candidate);
+        if img.is_file() {
+            return Some(format!("file://{}", img.display()));
+        }
+    }
+    None
+}
+
+/// Builds an MPRIS2 [`Metadata`] payload for the active [`TrackSummary`].
+pub fn build_mpris_metadata(track: &TrackSummary) -> Metadata {
+    let mut meta = Metadata::new();
+    let sanitized_id: String = track
+        .id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let track_path = if sanitized_id.is_empty() {
+        "/io/aurahifi/track/current".to_string()
+    } else {
+        format!("/io/aurahifi/track/{sanitized_id}")
+    };
+    if let Ok(tid) = TrackId::try_from(track_path) {
+        meta.set_trackid(Some(tid));
+    }
+    meta.set_title(Some(track.title.clone()));
+    if !track.artist.is_empty() {
+        meta.set_artist(Some(vec![track.artist.clone()]));
+    }
+    if !track.album.is_empty() {
+        meta.set_album(Some(track.album.clone()));
+    }
+    if !track.album_artist.is_empty() {
+        meta.set_album_artist(Some(vec![track.album_artist.clone()]));
+    }
+    if !track.genre.is_empty() {
+        meta.set_genre(Some(vec![track.genre.clone()]));
+    }
+    meta.set_length(Some(Time::from_millis(track.duration_ms as i64)));
+    if let Some(art_url) = resolve_track_art_url(track) {
+        meta.set_art_url(Some(art_url));
+    }
+    meta
+}
+
+fn step_track_in_state(
+    guard: &mut InnerState,
+    audio_engine: &crate::audio::alsa_output::AlsaOutputEngine,
+    forward: bool,
+) {
+    let Some(current_idx) = guard
+        .tracks
+        .iter()
+        .position(|t| t.id == guard.playback.current_track_id)
+        .or_else(|| if guard.tracks.is_empty() { None } else { Some(0) })
+    else {
+        return;
+    };
+
+    let Some(target_idx) = compute_step_track_index(current_idx, guard.tracks.len(), forward) else {
+        return;
+    };
+
+    let was_playing = guard.playback.status == PlaybackStatus::Playing;
+    let next_track = guard.tracks[target_idx].clone();
+    guard.playback.current_track_id = next_track.id;
+    guard.playback.duration_ms = next_track.duration_ms;
+    guard.playback.position_ms = 0;
+    guard.spatial_dsp.set_sample_rate(next_track.sample_rate_hz);
+    guard.spatial_dsp.clear_on_seek();
+
+    let (locked, _) = guard.compute_volume_lock();
+    guard.playback.is_volume_locked = locked;
+    audio_engine.set_volume_locked(locked);
+    if locked {
+        guard.playback.volume_db = 0.0;
+        guard.playback.volume_normalized = 1.0;
+    }
+
+    if was_playing {
+        if let Some(dev) = guard.active_device().cloned() {
+            let rate = if dev.supported_sample_rates.contains(&next_track.sample_rate_hz) {
+                next_track.sample_rate_hz
+            } else {
+                dev.supported_sample_rates
+                    .first()
+                    .copied()
+                    .unwrap_or(48_000)
+            };
+            let format = StreamFormat::Pcm {
+                sample_rate_hz: rate,
+                bit_depth: next_track.bit_depth,
+                channels: 2,
+            };
+            if audio_engine
+                .open_stream(
+                    &dev.alsa_id,
+                    format,
+                    guard.exclusive_mode,
+                    131072,
+                    Some(next_track.path),
+                )
+                .is_err()
+            {
+                guard.playback.status = PlaybackStatus::HaltedHardwareError;
+                audio_engine.set_playing(false);
+            } else {
+                audio_engine.set_playing(true);
+            }
+        }
+    }
+
+    let sp = guard.build_signal_path();
+    guard.emit_hardware_event(HardwareEvent::SignalPathChanged {
+        timestamp_ms: now_ms(),
+        integrity: sp.integrity,
+        summary: sp.summary_label,
+    });
+}
 
 pub struct AuraMprisPlayer {
     state: AppState,
@@ -73,53 +258,13 @@ impl RootInterface for AuraMprisPlayer {
 impl PlayerInterface for AuraMprisPlayer {
     async fn next(&self) -> zbus::fdo::Result<()> {
         let mut guard = self.state.inner.write().await;
-        if !guard.tracks.is_empty() {
-            let idx = guard
-                .tracks
-                .iter()
-                .position(|t| t.id == guard.playback.current_track_id)
-                .unwrap_or(0);
-            let next_idx = (idx + 1) % guard.tracks.len();
-            let (id, dur) = (
-                guard.tracks[next_idx].id.clone(),
-                guard.tracks[next_idx].duration_ms,
-            );
-            guard.playback.current_track_id = id;
-            guard.playback.duration_ms = dur;
-            guard.playback.position_ms = 0;
-            let sp = guard.build_signal_path();
-            guard.emit_hardware_event(HardwareEvent::SignalPathChanged {
-                timestamp_ms: now_ms(),
-                integrity: sp.integrity,
-                summary: sp.summary_label,
-            });
-        }
+        step_track_in_state(&mut guard, &self.state.audio_engine, true);
         Ok(())
     }
 
     async fn previous(&self) -> zbus::fdo::Result<()> {
         let mut guard = self.state.inner.write().await;
-        if !guard.tracks.is_empty() {
-            let idx = guard
-                .tracks
-                .iter()
-                .position(|t| t.id == guard.playback.current_track_id)
-                .unwrap_or(0);
-            let prev_idx = (idx + guard.tracks.len() - 1) % guard.tracks.len();
-            let (id, dur) = (
-                guard.tracks[prev_idx].id.clone(),
-                guard.tracks[prev_idx].duration_ms,
-            );
-            guard.playback.current_track_id = id;
-            guard.playback.duration_ms = dur;
-            guard.playback.position_ms = 0;
-            let sp = guard.build_signal_path();
-            guard.emit_hardware_event(HardwareEvent::SignalPathChanged {
-                timestamp_ms: now_ms(),
-                integrity: sp.integrity,
-                summary: sp.summary_label,
-            });
-        }
+        step_track_in_state(&mut guard, &self.state.audio_engine, false);
         Ok(())
     }
 
@@ -132,6 +277,13 @@ impl PlayerInterface for AuraMprisPlayer {
 
     async fn play_pause(&self) -> zbus::fdo::Result<()> {
         let mut guard = self.state.inner.write().await;
+        if guard.active_error.is_some()
+            || self.state.audio_engine.control.unplug_halted.load(Ordering::Acquire)
+        {
+            guard.playback.status = PlaybackStatus::HaltedHardwareError;
+            self.state.audio_engine.set_playing(false);
+            return Ok(());
+        }
         let now_playing = guard.playback.status != PlaybackStatus::Playing;
         guard.playback.status = if now_playing {
             PlaybackStatus::Playing
@@ -152,6 +304,13 @@ impl PlayerInterface for AuraMprisPlayer {
 
     async fn play(&self) -> zbus::fdo::Result<()> {
         let mut guard = self.state.inner.write().await;
+        if guard.active_error.is_some()
+            || self.state.audio_engine.control.unplug_halted.load(Ordering::Acquire)
+        {
+            guard.playback.status = PlaybackStatus::HaltedHardwareError;
+            self.state.audio_engine.set_playing(false);
+            return Ok(());
+        }
         guard.playback.status = PlaybackStatus::Playing;
         self.state.audio_engine.set_playing(true);
         Ok(())
@@ -159,10 +318,13 @@ impl PlayerInterface for AuraMprisPlayer {
 
     async fn seek(&self, offset: Time) -> zbus::fdo::Result<()> {
         let mut guard = self.state.inner.write().await;
-        let delta_ms = offset.as_millis();
-        let next_pos = (guard.playback.position_ms as i64 + delta_ms)
-            .clamp(0, guard.playback.duration_ms as i64) as u64;
+        let next_pos = compute_seek_position_ms(
+            guard.playback.position_ms,
+            guard.playback.duration_ms,
+            offset.as_millis(),
+        );
         guard.playback.position_ms = next_pos;
+        guard.spatial_dsp.clear_on_seek();
         Ok(())
     }
 
@@ -170,6 +332,7 @@ impl PlayerInterface for AuraMprisPlayer {
         let mut guard = self.state.inner.write().await;
         let pos_ms = position.as_millis().max(0) as u64;
         guard.playback.position_ms = pos_ms.min(guard.playback.duration_ms);
+        guard.spatial_dsp.clear_on_seek();
         Ok(())
     }
 
@@ -179,31 +342,17 @@ impl PlayerInterface for AuraMprisPlayer {
 
     async fn playback_status(&self) -> zbus::fdo::Result<MprisPlaybackStatus> {
         let guard = self.state.inner.read().await;
-        Ok(match guard.playback.status {
-            PlaybackStatus::Playing => MprisPlaybackStatus::Playing,
-            PlaybackStatus::Paused | PlaybackStatus::Buffering => MprisPlaybackStatus::Paused,
-            PlaybackStatus::Stopped | PlaybackStatus::HaltedHardwareError => {
-                MprisPlaybackStatus::Stopped
-            }
-        })
+        Ok(map_playback_status(guard.playback.status))
     }
 
     async fn loop_status(&self) -> zbus::fdo::Result<LoopStatus> {
         let guard = self.state.inner.read().await;
-        Ok(match guard.playback.repeat_mode.as_str() {
-            "one" => LoopStatus::Track,
-            "all" => LoopStatus::Playlist,
-            _ => LoopStatus::None,
-        })
+        Ok(map_loop_status(guard.playback.repeat_mode.as_str()))
     }
 
     async fn set_loop_status(&self, loop_status: LoopStatus) -> zbus::Result<()> {
         let mut guard = self.state.inner.write().await;
-        guard.playback.repeat_mode = match loop_status {
-            LoopStatus::Track => "one".into(),
-            LoopStatus::Playlist => "all".into(),
-            LoopStatus::None => "off".into(),
-        };
+        guard.playback.repeat_mode = loop_status_to_repeat_mode(loop_status).into();
         Ok(())
     }
 
@@ -228,13 +377,10 @@ impl PlayerInterface for AuraMprisPlayer {
 
     async fn metadata(&self) -> zbus::fdo::Result<Metadata> {
         let guard = self.state.inner.read().await;
-        let mut meta = Metadata::new();
-        if let Some(track) = guard.current_track() {
-            meta.set_title(Some(track.title.clone()));
-            meta.set_artist(Some(vec![track.artist.clone()]));
-            meta.set_album(Some(track.album.clone()));
-            meta.set_length(Some(Time::from_millis(track.duration_ms as i64)));
-        }
+        let meta = guard
+            .current_track()
+            .map(build_mpris_metadata)
+            .unwrap_or_default();
         Ok(meta)
     }
 
@@ -310,4 +456,99 @@ pub fn spawn_mpris_server(app_state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(path: String, artwork_theme: String) -> TrackSummary {
+        TrackSummary {
+            id: "trk-01".into(),
+            path,
+            cue_parent_path: None,
+            cue_start_ms: None,
+            cue_end_ms: None,
+            cue_index: None,
+            title: "So What".into(),
+            artist: "Miles Davis".into(),
+            album: "Kind of Blue".into(),
+            album_artist: "Miles Davis".into(),
+            genre: "Jazz".into(),
+            year: 1959,
+            duration_ms: 562_000,
+            codec: "FLAC".into(),
+            sample_rate_hz: 192_000,
+            bit_depth: 24,
+            channels: 2,
+            channel_layout: "Stereo".into(),
+            is_dsd: false,
+            dsd_rate_multiplier: None,
+            is_atmos: false,
+            bpm: 138,
+            musical_key: "D Dorian".into(),
+            dynamic_range_dr: 14,
+            integrated_lufs: -15.2,
+            true_peak_dbtp: -1.1,
+            replay_gain_track_db: -2.0,
+            mbid_recording: "mbid-1".into(),
+            artwork_theme,
+            waveform_peaks: vec![],
+        }
+    }
+
+    #[test]
+    fn maps_playback_and_loop_statuses_accurately() {
+        assert_eq!(
+            map_playback_status(PlaybackStatus::Playing),
+            MprisPlaybackStatus::Playing
+        );
+        assert_eq!(
+            map_playback_status(PlaybackStatus::Paused),
+            MprisPlaybackStatus::Paused
+        );
+        assert_eq!(
+            map_playback_status(PlaybackStatus::HaltedHardwareError),
+            MprisPlaybackStatus::Stopped
+        );
+
+        assert_eq!(map_loop_status("one"), LoopStatus::Track);
+        assert_eq!(map_loop_status("all"), LoopStatus::Playlist);
+        assert_eq!(map_loop_status("off"), LoopStatus::None);
+        assert_eq!(loop_status_to_repeat_mode(LoopStatus::Track), "one");
+        assert_eq!(loop_status_to_repeat_mode(LoopStatus::Playlist), "all");
+        assert_eq!(loop_status_to_repeat_mode(LoopStatus::None), "off");
+    }
+
+    #[test]
+    fn seek_and_step_track_index_clamp_and_wrap_cleanly() {
+        assert_eq!(compute_seek_position_ms(10_000, 100_000, -25_000), 0);
+        assert_eq!(compute_seek_position_ms(90_000, 100_000, 25_000), 100_000);
+        assert_eq!(compute_seek_position_ms(10_000, 100_000, 5_000), 15_000);
+
+        assert_eq!(compute_step_track_index(0, 0, true), None);
+        assert_eq!(compute_step_track_index(2, 3, true), Some(0));
+        assert_eq!(compute_step_track_index(0, 3, false), Some(2));
+    }
+
+    #[test]
+    fn builds_metadata_with_sidecar_artwork_url_when_present() {
+        let dir = std::env::temp_dir().join(format!("aurahifi_mpris_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cover = dir.join("cover.jpg");
+        let _ = std::fs::write(&cover, b"jpeg");
+        let audio = dir.join("track.flac");
+
+        let trk = sample_track(audio.to_string_lossy().into_owned(), "midnight".into());
+        let art = resolve_track_art_url(&trk).expect("resolve sidecar cover.jpg");
+        assert!(art.starts_with("file://"));
+        assert!(art.ends_with("cover.jpg"));
+
+        let meta = build_mpris_metadata(&trk);
+        assert_eq!(meta.title(), Some("So What"));
+        assert_eq!(meta.album(), Some("Kind of Blue"));
+        assert_eq!(meta.art_url(), Some(art.as_str()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
