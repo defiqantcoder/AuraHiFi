@@ -134,13 +134,7 @@ fn step_track_in_state(
         .tracks
         .iter()
         .position(|t| t.id == guard.playback.current_track_id)
-        .or_else(|| {
-            if guard.tracks.is_empty() {
-                None
-            } else {
-                Some(0)
-            }
-        })
+        .or((!guard.tracks.is_empty()).then_some(0))
     else {
         return;
     };

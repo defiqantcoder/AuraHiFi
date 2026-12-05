@@ -20,6 +20,12 @@ ignore = [
     "RUSTSEC-2026-0372", # zvariant_derive (merged into zbus 6.0)
     "RUSTSEC-2024-0370", # proc-macro-error (used in gtk3/glib macros)
     "RUSTSEC-2024-0429", # glib 0.18.5 VariantStrIter (transitive via tauri/webkit2gtk)
+    "RUSTSEC-2026-0543", # chrono unmaintained (transitive via extism/lofty)
+    "RUSTSEC-2026-0587", # wasmtime-wasi Windows-only drive-prefix escape (WASI denied + Linux-only)
+    "RUSTSEC-2026-0633", # wasmtime 49.0.6 (pinned by extism 1.41.0)
+    "RUSTSEC-2026-0642", # wasmtime 49.0.6 (pinned by extism 1.41.0)
+    "RUSTSEC-2026-0647", # wasmtime 49.0.6 (pinned by extism 1.41.0)
+    "RUSTSEC-2026-0648", # wasmtime 49.0.6 (pinned by extism 1.41.0)
 ]
 
 [licenses]

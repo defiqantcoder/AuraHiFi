@@ -85,6 +85,12 @@ jobs:
           --ignore RUSTSEC-2026-0370
           --ignore RUSTSEC-2026-0371
           --ignore RUSTSEC-2026-0372
+          --ignore RUSTSEC-2026-0543
+          --ignore RUSTSEC-2026-0587
+          --ignore RUSTSEC-2026-0633
+          --ignore RUSTSEC-2026-0642
+          --ignore RUSTSEC-2026-0647
+          --ignore RUSTSEC-2026-0648
 
       - name: Run Cargo Deny (Licenses, Bans, Advisories, Sources)
         run: cargo deny check
