@@ -125,13 +125,42 @@ export function resolveGlobalShortcut(
  * Safely extracts a lightweight target snapshot from a real DOM EventTarget.
  */
 export function extractTargetSnapshot(target: EventTarget | null): ShortcutTargetSnapshot | null {
-  if (!target || typeof target !== 'object' || !('tagName' in target)) {
+  if (!target || typeof target !== 'object') {
     return null;
   }
-  const el = target as HTMLElement;
+
+  // Unwrap ShadowRoot to its host element if an event targets the shadow root directly
+  let resolved: object = target;
+  if (
+    (typeof ShadowRoot !== 'undefined' && resolved instanceof ShadowRoot) ||
+    (!('tagName' in resolved) && 'host' in resolved && (resolved as { host?: unknown }).host)
+  ) {
+    const host = (resolved as { host?: unknown }).host;
+    if (!host || typeof host !== 'object') {
+      return null;
+    }
+    resolved = host;
+  }
+
+  if (!('tagName' in resolved)) {
+    return null;
+  }
+
+  const el = resolved as Partial<HTMLElement> & { tagName?: unknown; type?: unknown };
+  if (typeof el.tagName !== 'string') {
+    return null;
+  }
+
+  const inputType =
+    typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement
+      ? el.type
+      : el.tagName.toUpperCase() === 'INPUT' && typeof el.type === 'string'
+        ? el.type
+        : undefined;
+
   return {
-    tagName: el.tagName || '',
-    inputType: el instanceof HTMLInputElement ? el.type : undefined,
+    tagName: el.tagName,
+    inputType,
     isContentEditable: Boolean(el.isContentEditable),
     role: typeof el.getAttribute === 'function' ? el.getAttribute('role') : null,
   };

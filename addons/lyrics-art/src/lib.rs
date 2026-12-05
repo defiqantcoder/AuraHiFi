@@ -102,7 +102,10 @@ fn fetch_lyrics_internal(input: String) -> Result<String, Error> {
         }
         _ => {
             // Offline or search endpoint fallback
-            let fallback_url = format!("https://lrclib.net/api/v2/search?q={}+{}", encoded_track, encoded_artist);
+            let fallback_url = format!(
+                "https://lrclib.net/api/v2/search?q={}+{}",
+                encoded_track, encoded_artist
+            );
             let search_req = HttpRequest::new(&fallback_url)
                 .with_method("GET")
                 .with_header("User-Agent", LRCLIB_USER_AGENT);
@@ -124,8 +127,10 @@ fn fetch_lyrics_internal(input: String) -> Result<String, Error> {
         }
     }
 
+    let has_genuine_lyrics = !synced_lines.is_empty() || !plain_text.is_empty();
+
     // If still empty (e.g. offline test environment), generate formatted fallback lyrics
-    if synced_lines.is_empty() && plain_text.is_empty() {
+    if !has_genuine_lyrics {
         plain_text = format!(
             "Lyrics for {} by {}\n(Offline mode: cached in local library.db)",
             req.track_name, req.artist_name
@@ -141,19 +146,22 @@ fn fetch_lyrics_internal(input: String) -> Result<String, Error> {
             },
             SyncedLyricLine {
                 time_ms: 24000,
-                text: "Precision lossless acoustics preserved through ALSA hardware exclusive".into(),
+                text: "Precision lossless acoustics preserved through ALSA hardware exclusive"
+                    .into(),
             },
         ];
     }
 
-    // Save to Host SQLite lyrics_cache
-    let cache_entry = serde_json::json!({
-        "track_id": req.track_id,
-        "source": "LRCLIB",
-        "synced_lrc": raw_synced_lrc,
-        "plain_text": plain_text,
-    });
-    let _ = unsafe { save_lyrics_cache(cache_entry.to_string()) };
+    // Only cache genuine lyrics payloads in Host SQLite lyrics_cache
+    if has_genuine_lyrics {
+        let cache_entry = serde_json::json!({
+            "track_id": req.track_id,
+            "source": "LRCLIB",
+            "synced_lrc": raw_synced_lrc,
+            "plain_text": plain_text,
+        });
+        let _ = unsafe { save_lyrics_cache(cache_entry.to_string()) };
+    }
 
     let payload = LyricsPayload {
         track_id: req.track_id,
@@ -175,7 +183,10 @@ fn fetch_art_internal(input: String) -> Result<String, Error> {
         _ => "front-500",
     };
 
-    let caa_url = format!("https://coverartarchive.org/release/{}/{}", req.release_mbid, size_str);
+    let caa_url = format!(
+        "https://coverartarchive.org/release/{}/{}",
+        req.release_mbid, size_str
+    );
 
     let http_req = HttpRequest::new(&caa_url)
         .with_method("GET")
@@ -190,7 +201,11 @@ fn fetch_art_internal(input: String) -> Result<String, Error> {
             // 307 Temporary Redirect is standard for Cover Art Archive -> Internet Archive
             if code == 307 || code == 302 || code == 301 {
                 if let Some(loc) = res.header("Location") {
-                    final_url = loc.to_string();
+                    if is_allowed_art_url(loc) {
+                        final_url = loc.to_string();
+                    } else {
+                        status = "blocked_redirect".to_string();
+                    }
                 }
             } else if code == 404 {
                 status = "not_found".to_string();
@@ -254,6 +269,31 @@ fn parse_lrc(lrc_text: &str) -> Vec<SyncedLyricLine> {
     lines
 }
 
+fn is_allowed_art_url(url: &str) -> bool {
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    host == "coverartarchive.org"
+        || host == "archive.org"
+        || (host.ends_with(".archive.org") && host.len() > ".archive.org".len())
+}
+
 fn parse_timecode(tc: &str) -> Option<u64> {
     let parts: Vec<&str> = tc.split(':').collect();
     if parts.len() != 2 {
@@ -263,11 +303,11 @@ fn parse_timecode(tc: &str) -> Option<u64> {
     let secs_parts: Vec<&str> = parts[1].split('.').collect();
     let secs = secs_parts[0].parse::<u64>().ok()?;
     let millis = if secs_parts.len() > 1 {
-        let mut m_str = secs_parts[1].to_string();
-        while m_str.len() < 3 {
+        let mut m_str: String = secs_parts[1].chars().take(3).collect();
+        while m_str.chars().count() < 3 {
             m_str.push('0');
         }
-        m_str[0..3].parse::<u64>().unwrap_or(0)
+        m_str.parse::<u64>().unwrap_or(0)
     } else {
         0
     };
@@ -286,4 +326,37 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_timecode_handles_non_ascii_without_panicking() {
+        assert_eq!(parse_timecode("01:23.45"), Some(83_450));
+        assert_eq!(parse_timecode("00:05.7"), Some(5_700));
+        assert_eq!(parse_timecode("00:05.éé"), Some(5_000));
+        assert_eq!(parse_timecode("00:05.1é"), Some(5_000));
+        assert_eq!(parse_timecode("invalid"), None);
+    }
+
+    #[test]
+    fn is_allowed_art_url_validates_hosts() {
+        assert!(is_allowed_art_url(
+            "https://coverartarchive.org/release/123/front-500"
+        ));
+        assert!(is_allowed_art_url(
+            "https://archive.org/download/mbid-123/cover.jpg"
+        ));
+        assert!(is_allowed_art_url(
+            "https://ia800100.us.archive.org/1/items/cover.jpg"
+        ));
+        assert!(!is_allowed_art_url("https://evil.com/cover.jpg"));
+        assert!(!is_allowed_art_url(
+            "https://coverartarchive.org@evil.com/cover.jpg"
+        ));
+        assert!(!is_allowed_art_url("https://notarchive.org/cover.jpg"));
+        assert!(!is_allowed_art_url("javascript:alert(1)"));
+    }
 }

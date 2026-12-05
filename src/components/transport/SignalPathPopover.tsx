@@ -71,6 +71,15 @@ export function SignalPathPopover() {
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const [copied, setCopied] = useState(false);
   const [switchingPreset, setSwitchingPreset] = useState<SignalPathPreviewPreset | null>(null);
+  const [xruns, setXruns] = useState(0);
+
+  useEffect(() => {
+    if (!open) return;
+    const unsub = useAudioStore.getState().subscribeTelemetry((frame) => {
+      setXruns(frame.xruns);
+    });
+    return unsub;
+  }, [open]);
 
   // Dismiss on outside click (Escape is handled centrally by useGlobalKeyboardShortcuts)
   useEffect(() => {
@@ -124,7 +133,7 @@ export function SignalPathPopover() {
   const BannerIcon = bannerConfig.Icon;
 
   const handleCopyReport = async () => {
-    const report = formatDiagnosticReport(signalPath, activeDevice, currentTrack, ringBufferMb, 0);
+    const report = formatDiagnosticReport(signalPath, activeDevice, currentTrack, ringBufferMb, xruns);
     try {
       await navigator.clipboard.writeText(report);
     } catch {
@@ -296,7 +305,9 @@ export function SignalPathPopover() {
           </div>
           <div className="flex flex-col border-l border-[#2B3342] pl-2">
             <span className="text-[#9AA4B2]">Xruns</span>
-            <span className="font-semibold text-[#10B981]">0</span>
+            <span className={`font-semibold ${xruns > 0 ? 'text-[#F59E0B]' : 'text-[#10B981]'}`}>
+              {xruns}
+            </span>
           </div>
         </div>
 

@@ -140,34 +140,12 @@ export class TauriAudioBridge implements AudioBridge {
   }
 
   subscribeScanProgress(cb: (event: ScanProgressEvent) => void): () => void {
-    let active = true;
-    let subscriptionId: string | null = null;
-
-    loadTauriCore()
-      .then(async ({ invoke, Channel }) => {
-        if (!active) return;
-        const channel = new Channel<ScanProgressEvent>();
-        channel.onmessage = (event) => {
-          if (active) cb(event);
-        };
-        subscriptionId = await invoke<string>('subscribe_scan_progress', {
-          onProgress: channel,
-        });
-      })
-      .catch((err) => {
-        if (active) {
-          console.error('[TauriAudioBridge] subscribe_scan_progress failed:', err);
-        }
-      });
-
-    return () => {
-      active = false;
-      if (subscriptionId) {
-        const id = subscriptionId;
-        subscriptionId = null;
-        void this.invokeCmd<void>('unsubscribe_scan_progress', { subscriptionId: id }).catch(() => {});
-      }
-    };
+    return this.createChannelSubscription<ScanProgressEvent>(
+      'subscribe_scan_progress',
+      'unsubscribe_scan_progress',
+      'onProgress',
+      cb
+    );
   }
 
   setApiCredential(service: string, secret: string, model?: string): Promise<void> {
@@ -233,29 +211,37 @@ export class TauriAudioBridge implements AudioBridge {
     return this.invokeCmd<PlaybackState>('get_playback_state');
   }
 
-  subscribeTelemetry(cb: (frame: TelemetryFrame) => void): () => void {
+  private createChannelSubscription<T>(
+    subscribeCmd: string,
+    unsubscribeCmd: string,
+    channelArgKey: string,
+    cb: (payload: T) => void
+  ): () => void {
     let active = true;
     let subscriptionId: string | null = null;
 
     void loadTauriCore()
       .then(async ({ invoke, Channel }) => {
-        if (!active) return;
-        const channel = new Channel<TelemetryFrame>();
-        channel.onmessage = (frame) => {
+        const channel = new Channel<T>();
+        channel.onmessage = (payload) => {
           if (active) {
-            cb(frame);
+            cb(payload);
           }
         };
-        subscriptionId = await invoke<string>('subscribe_telemetry', {
-          onFrame: channel,
+        const acquiredId = await invoke<string>(subscribeCmd, {
+          [channelArgKey]: channel,
         });
-        if (!active && subscriptionId) {
-          await invoke<void>('unsubscribe_telemetry', { subscriptionId });
+        if (!active) {
+          if (acquiredId) {
+            await invoke<void>(unsubscribeCmd, { subscriptionId: acquiredId }).catch(() => {});
+          }
+          return;
         }
+        subscriptionId = acquiredId;
       })
       .catch((err) => {
         if (active) {
-          console.error('[TauriAudioBridge] subscribe_telemetry failed:', err);
+          console.error(`[TauriAudioBridge] ${subscribeCmd} failed:`, err);
         }
       });
 
@@ -264,49 +250,29 @@ export class TauriAudioBridge implements AudioBridge {
       if (subscriptionId) {
         const idToRelease = subscriptionId;
         subscriptionId = null;
-        void this.invokeCmd<void>('unsubscribe_telemetry', {
+        void this.invokeCmd<void>(unsubscribeCmd, {
           subscriptionId: idToRelease,
         }).catch(() => {});
       }
     };
   }
 
+  subscribeTelemetry(cb: (frame: TelemetryFrame) => void): () => void {
+    return this.createChannelSubscription<TelemetryFrame>(
+      'subscribe_telemetry',
+      'unsubscribe_telemetry',
+      'onFrame',
+      cb
+    );
+  }
+
   subscribeHardwareEvents(cb: (event: HardwareEvent) => void): () => void {
-    let active = true;
-    let subscriptionId: string | null = null;
-
-    void loadTauriCore()
-      .then(async ({ invoke, Channel }) => {
-        if (!active) return;
-        const channel = new Channel<HardwareEvent>();
-        channel.onmessage = (event) => {
-          if (active) {
-            cb(event);
-          }
-        };
-        subscriptionId = await invoke<string>('subscribe_hardware_events', {
-          onEvent: channel,
-        });
-        if (!active && subscriptionId) {
-          await invoke<void>('unsubscribe_hardware_events', { subscriptionId });
-        }
-      })
-      .catch((err) => {
-        if (active) {
-          console.error('[TauriAudioBridge] subscribe_hardware_events failed:', err);
-        }
-      });
-
-    return () => {
-      active = false;
-      if (subscriptionId) {
-        const idToRelease = subscriptionId;
-        subscriptionId = null;
-        void this.invokeCmd<void>('unsubscribe_hardware_events', {
-          subscriptionId: idToRelease,
-        }).catch(() => {});
-      }
-    };
+    return this.createChannelSubscription<HardwareEvent>(
+      'subscribe_hardware_events',
+      'unsubscribe_hardware_events',
+      'onEvent',
+      cb
+    );
   }
 
   setDeviceDsdMode(alsaId: string, dsdMode: DsdCapability): Promise<SignalPathState> {

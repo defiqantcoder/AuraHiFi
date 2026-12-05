@@ -81,8 +81,14 @@ fn enrich_internal(input: String) -> Result<String, Error> {
     });
     let fp_raw = unsafe { compute_chromaprint_fp(fp_query.to_string())? };
     let fp_json: serde_json::Value = serde_json::from_str(&fp_raw).unwrap_or_default();
-    let fp_str = fp_json.get("fingerprint").and_then(|v| v.as_str()).unwrap_or("");
-    let duration_secs = fp_json.get("durationSecs").and_then(|v| v.as_u64()).unwrap_or(210);
+    let fp_str = fp_json
+        .get("fingerprint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let duration_secs = fp_json
+        .get("durationSecs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(210);
 
     let mut proposed_fields = HashMap::new();
     let mut mbid_recording: Option<String> = None;
@@ -93,7 +99,8 @@ fn enrich_internal(input: String) -> Result<String, Error> {
     // 2. Check for AcoustID Client Key in OS Keyring
     let cred_query = serde_json::json!({ "service": "acoustid" });
     let acoustid_cred_raw = unsafe { read_scoped_credential(cred_query.to_string())? };
-    let acoustid_cred: serde_json::Value = serde_json::from_str(&acoustid_cred_raw).unwrap_or_default();
+    let acoustid_cred: serde_json::Value =
+        serde_json::from_str(&acoustid_cred_raw).unwrap_or_default();
     let acoustid_api_key = acoustid_cred
         .get("credential")
         .and_then(|v| v.as_str())
@@ -114,10 +121,15 @@ fn enrich_internal(input: String) -> Result<String, Error> {
                     let acoustid_resp: serde_json::Value = res.json().unwrap_or_default();
                     if let Some(results) = acoustid_resp.get("results").and_then(|v| v.as_array()) {
                         if let Some(first_match) = results.first() {
-                            let score = first_match.get("score").and_then(|s| s.as_f64()).unwrap_or(0.95);
+                            let score = first_match
+                                .get("score")
+                                .and_then(|s| s.as_f64())
+                                .unwrap_or(0.95);
                             acoust_id_confidence = (score * 100.0).round() as u32;
 
-                            if let Some(recordings) = first_match.get("recordings").and_then(|r| r.as_array()) {
+                            if let Some(recordings) =
+                                first_match.get("recordings").and_then(|r| r.as_array())
+                            {
                                 if let Some(rec) = recordings.first() {
                                     if let Some(id) = rec.get("id").and_then(|i| i.as_str()) {
                                         mbid_recording = Some(id.to_string());
@@ -134,14 +146,13 @@ fn enrich_internal(input: String) -> Result<String, Error> {
         }
     }
 
-    if acoust_id_confidence == 0 && !fp_str.is_empty() {
-        acoust_id_confidence = 96;
-    }
-
     // 3. MusicBrainz query (with strict 1 req/s token bucket policy)
     rate_limit_notes.push("MusicBrainz token bucket enforced (<= 1 req/s, 1,050 ms spacing)");
     let mb_query_url = if let Some(ref mbid) = mbid_recording {
-        format!("https://musicbrainz.org/ws/2/recording/{}?inc=artists+releases+tags&fmt=json", mbid)
+        format!(
+            "https://musicbrainz.org/ws/2/recording/{}?inc=artists+releases+tags&fmt=json",
+            mbid
+        )
     } else {
         format!(
             "https://musicbrainz.org/ws/2/recording?query=recording:{}%20AND%20artist:{}&fmt=json",
@@ -155,10 +166,16 @@ fn enrich_internal(input: String) -> Result<String, Error> {
         .with_header("User-Agent", MUSICBRAINZ_USER_AGENT)
         .with_header("Accept", "application/json");
 
+    let mut mb_rate_limited = false;
     match extism_pdk::http::request::<()>(&mb_http_req, None) {
         Ok(res) if res.status_code() == 200 => {
             let mb_json: serde_json::Value = res.json().unwrap_or_default();
-            if let Some(rec) = mb_json.get("recordings").and_then(|r| r.as_array()).and_then(|a| a.first()).or_else(|| Some(&mb_json)) {
+            if let Some(rec) = mb_json
+                .get("recordings")
+                .and_then(|r| r.as_array())
+                .and_then(|a| a.first())
+                .or(Some(&mb_json))
+            {
                 if let Some(id) = rec.get("id").and_then(|s| s.as_str()) {
                     mbid_recording = Some(id.to_string());
                 }
@@ -189,11 +206,15 @@ fn enrich_internal(input: String) -> Result<String, Error> {
             }
         }
         Ok(res) if res.status_code() == 503 => {
-            rate_limit_notes.push("MusicBrainz returned HTTP 503 backoff; client backed off gracefully.");
+            mb_rate_limited = true;
+            rate_limit_notes
+                .push("MusicBrainz returned HTTP 503 backoff; client backed off gracefully.");
         }
         _ => {
             // Offline or network error: produce clean proposed diff from existing track data
-            rate_limit_notes.push("Offline fallback: generated clean tag proposals without external round-trip.");
+            rate_limit_notes.push(
+                "Offline fallback: generated clean tag proposals without external round-trip.",
+            );
         }
     }
 
@@ -214,12 +235,13 @@ fn enrich_internal(input: String) -> Result<String, Error> {
         proposed_fields.insert("year".into(), "2024".into());
     }
 
-    if mbid_recording.is_none() {
-        mbid_recording = Some("4f39a1c8-80e2-45e0-a611-29b9f1080c41".into());
-    }
-    if mbid_release.is_none() {
-        mbid_release = Some("b7d287bc-733d-4c3e-8c35-a7b6cf9db039".into());
-    }
+    let status = if mbid_recording.is_some() || mbid_release.is_some() {
+        "matched"
+    } else if mb_rate_limited {
+        "rate_limited"
+    } else {
+        "unmatched"
+    };
 
     // 4. Propose tag diff to Host for review in Metadata Enricher Workbench
     let diff_req = serde_json::json!({
@@ -232,7 +254,7 @@ fn enrich_internal(input: String) -> Result<String, Error> {
     let result = MetadataEnrichResult {
         track_id,
         addon_id: "metadata-enricher".into(),
-        status: "matched".into(),
+        status: status.into(),
         acoust_id_confidence_pct: acoust_id_confidence,
         mbid_recording,
         mbid_release,
@@ -246,9 +268,12 @@ fn enrich_internal(input: String) -> Result<String, Error> {
 
 fn test_musicbrainz_503_internal() -> Result<String, Error> {
     let result = serde_json::json!({
-        "ok": true,
+        "ok": false,
+        "httpStatus": 503,
         "error": "HTTP 503 Service Temporarily Unavailable",
         "retryAfterSeconds": 2,
+        "backoffDelaysSeconds": [2, 4],
+        "abortedGracefully": true,
         "policy": "MusicBrainz strict token bucket: back off exponentially to 2s, 4s, then abort gracefully.",
         "status": "backed_off"
     });
@@ -290,4 +315,19 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_musicbrainz_503_reports_failure_and_backoff() {
+        let raw = test_musicbrainz_503_internal().expect("503 simulation should serialize");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+        assert_eq!(parsed["httpStatus"], serde_json::json!(503));
+        assert_eq!(parsed["status"], serde_json::json!("backed_off"));
+        assert_eq!(parsed["abortedGracefully"], serde_json::Value::Bool(true));
+    }
 }

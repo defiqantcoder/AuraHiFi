@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  extractTargetSnapshot,
   resolveGlobalShortcut,
   shouldTargetConsumeSpace,
   type ShortcutOverlayState,
@@ -140,4 +141,38 @@ test('isTauriRuntime and createAudioBridge select MockAudioBridge in browser/Nod
 
   const tauriBridge = createAudioBridge({ __TAURI_INTERNALS__: {} });
   assert.ok(tauriBridge instanceof TauriAudioBridge);
+});
+
+test('extractTargetSnapshot handles Element, ShadowRoot host, and non-Element targets safely', () => {
+  assert.equal(extractTargetSnapshot(null), null);
+  assert.equal(extractTargetSnapshot({} as EventTarget), null);
+
+  const inputLike = {
+    tagName: 'INPUT',
+    type: 'search',
+    isContentEditable: false,
+    getAttribute: (name: string) => (name === 'role' ? 'searchbox' : null),
+  } as unknown as EventTarget;
+
+  assert.deepEqual(extractTargetSnapshot(inputLike), {
+    tagName: 'INPUT',
+    inputType: 'search',
+    isContentEditable: false,
+    role: 'searchbox',
+  });
+
+  const shadowRootLike = {
+    host: {
+      tagName: 'AURA-SLIDER',
+      isContentEditable: false,
+      getAttribute: (name: string) => (name === 'role' ? 'slider' : null),
+    },
+  } as unknown as EventTarget;
+
+  assert.deepEqual(extractTargetSnapshot(shadowRootLike), {
+    tagName: 'AURA-SLIDER',
+    inputType: undefined,
+    isContentEditable: false,
+    role: 'slider',
+  });
 });

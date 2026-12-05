@@ -60,7 +60,8 @@ export function useGlobalKeyboardShortcuts(): void {
           break;
         }
         case 'toggle_play_pause': {
-          const isPlaying = state.playback?.status === 'playing';
+          if (!state.playback) break;
+          const isPlaying = state.playback.status === 'playing';
           void state.sendTransport({ type: isPlaying ? 'Pause' : 'Play' });
           break;
         }

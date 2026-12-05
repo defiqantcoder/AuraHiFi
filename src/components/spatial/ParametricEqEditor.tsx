@@ -74,6 +74,11 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
   const [draggingBandIdx, setDraggingBandIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const latestBandsRef = useRef<PeqBand[]>(config.peqBands);
+  const latestConfigRef = useRef<SpatialConfig>(config);
+
+  useEffect(() => {
+    latestConfigRef.current = config;
+  }, [config]);
 
   // Sync draft state when store config changes externally (e.g. preset load or reset)
   useEffect(() => {
@@ -152,30 +157,29 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
 
   const commitConfig = useCallback(
     (patch: Partial<SpatialConfig>) => {
-      void onUpdateConfig({
-        ...config,
+      const next: SpatialConfig = {
+        ...latestConfigRef.current,
         ...patch,
-      });
+      };
+      latestConfigRef.current = next;
+      void onUpdateConfig(next);
     },
-    [config, onUpdateConfig]
+    [onUpdateConfig]
   );
 
   const updateBandLocal = useCallback(
     (index: number, patch: Partial<PeqBand>, shouldCommit: boolean) => {
-      setDraftBands((prev) => {
-        const next = prev.map((b, i) => (i === index ? { ...b, ...patch } : b));
-        latestBandsRef.current = next;
-        if (shouldCommit) {
-          void onUpdateConfig({
-            ...config,
-            peqBands: next,
-            autoEqProfileName: 'Custom User Curve',
-          });
-        }
-        return next;
-      });
+      const next = latestBandsRef.current.map((b, i) => (i === index ? { ...b, ...patch } : b));
+      latestBandsRef.current = next;
+      setDraftBands(next);
+      if (shouldCommit) {
+        commitConfig({
+          peqBands: next,
+          autoEqProfileName: 'Custom User Curve',
+        });
+      }
     },
-    [config, onUpdateConfig]
+    [commitConfig]
   );
 
   const pointerToFreqAndDb = useCallback((clientX: number, clientY: number) => {
@@ -278,6 +282,22 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
     setDraftPreamp(rec);
     commitConfig({
       preampGainDb: rec,
+    });
+  };
+
+  const handleFlatten = () => {
+    if (disabled) return;
+    const flattenedBands = latestBandsRef.current.map((b) => ({
+      ...b,
+      gainDb: 0,
+    }));
+    latestBandsRef.current = flattenedBands;
+    setDraftBands(flattenedBands);
+    setDraftPreamp(0);
+    commitConfig({
+      peqBands: flattenedBands,
+      preampGainDb: 0,
+      autoEqProfileName: 'Flat Reference',
     });
   };
 
@@ -689,7 +709,7 @@ export const ParametricEqEditor: React.FC<ParametricEqEditorProps> = ({
           <button
             type="button"
             disabled={disabled}
-            onClick={() => handleLoadPreset('flat-reference')}
+            onClick={handleFlatten}
             className="inline-flex items-center gap-1.5 rounded-[8px] border border-[#2B3342] bg-[#14181F] px-2.5 py-1.5 text-xs font-medium text-[#9AA4B2] transition hover:text-[#F2F4F8]"
           >
             <RotateCcw className="h-3.5 w-3.5" />

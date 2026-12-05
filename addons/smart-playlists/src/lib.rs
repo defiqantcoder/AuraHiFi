@@ -133,10 +133,7 @@ fn try_gemini_online(
     api_key: &str,
     available_tracks: &[TrackSummaryData],
 ) -> Result<SmartPlaylistResult, String> {
-    let target_model = req
-        .model
-        .as_deref()
-        .unwrap_or("gemini-2.5-flash"); // default free-tier Flash model
+    let target_model = req.model.as_deref().unwrap_or("gemini-2.5-flash"); // default free-tier Flash model
 
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
@@ -294,19 +291,39 @@ fn run_offline_local(
 }
 
 fn extract_bpm_bounds(prompt: &str) -> (u32, u32) {
-    for word in prompt.split_whitespace() {
+    let prompt_lower = prompt.to_lowercase();
+    let mut prev_num: Option<u32> = None;
+
+    for raw_word in prompt_lower.split_whitespace() {
+        let word = raw_word.trim_matches(|c: char| !c.is_alphanumeric());
         if let Some(num_str) = word.strip_suffix("bpm") {
-            if let Ok(bpm) = num_str.parse::<u32>() {
+            if !num_str.is_empty() {
+                if let Ok(bpm) = num_str.parse::<u32>() {
+                    return (bpm.saturating_sub(10), bpm + 10);
+                }
+            } else if let Some(bpm) = prev_num {
                 return (bpm.saturating_sub(10), bpm + 10);
             }
         }
+        prev_num = word.parse::<u32>().ok();
     }
 
-    if prompt.contains("late-night") || prompt.contains("ambient") || prompt.contains("slow") || prompt.contains("ballad") {
+    if prompt_lower.contains("late-night")
+        || prompt_lower.contains("ambient")
+        || prompt_lower.contains("slow")
+        || prompt_lower.contains("ballad")
+    {
         (55, 90)
-    } else if prompt.contains("workout") || prompt.contains("fast") || prompt.contains("running") || prompt.contains("energy") {
+    } else if prompt_lower.contains("workout")
+        || prompt_lower.contains("fast")
+        || prompt_lower.contains("running")
+        || prompt_lower.contains("energy")
+    {
         (120, 160)
-    } else if prompt.contains("swing") || prompt.contains("groove") || prompt.contains("midtempo") {
+    } else if prompt_lower.contains("swing")
+        || prompt_lower.contains("groove")
+        || prompt_lower.contains("midtempo")
+    {
         (90, 125)
     } else {
         (60, 140)
@@ -355,6 +372,7 @@ fn synthesize_bliss_vector(prompt: &str) -> [f32; 6] {
     v
 }
 
+#[allow(clippy::too_many_arguments)]
 fn filter_and_rank_locally(
     tracks: &[TrackSummaryData],
     bpm_min: u32,
@@ -365,7 +383,7 @@ fn filter_and_rank_locally(
     seed_track_id: Option<&str>,
     limit: usize,
 ) -> Vec<TrackSummaryData> {
-    let mut filtered: Vec<TrackSummaryData> = tracks
+    let base_filtered: Vec<TrackSummaryData> = tracks
         .iter()
         .filter(|t| {
             if let Some(fmt) = format_filter {
@@ -388,6 +406,18 @@ fn filter_and_rank_locally(
         })
         .cloned()
         .collect();
+
+    let bpm_matched: Vec<TrackSummaryData> = base_filtered
+        .iter()
+        .filter(|t| t.bpm >= bpm_min && t.bpm <= bpm_max)
+        .cloned()
+        .collect();
+
+    let mut filtered = if bpm_matched.is_empty() {
+        base_filtered
+    } else {
+        bpm_matched
+    };
 
     let seed_track = seed_track_id.and_then(|sid| tracks.iter().find(|t| t.id == sid));
 
@@ -454,4 +484,52 @@ pub fn run_action(input: String) -> FnResult<String> {
         }
     }
     generate_playlist_internal(input).map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(id: &str, bpm: u32, genre: &str) -> TrackSummaryData {
+        TrackSummaryData {
+            id: id.into(),
+            title: format!("Track {id}"),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            genre: genre.into(),
+            year: 2024,
+            bpm,
+            musical_key: "C".into(),
+            dynamic_range_dr: 12,
+            is_dsd: false,
+            is_atmos: false,
+            sample_rate_hz: 96000,
+            path: String::new(),
+            duration_ms: 180_000,
+        }
+    }
+
+    #[test]
+    fn extract_bpm_bounds_is_case_insensitive_and_supports_space() {
+        assert_eq!(extract_bpm_bounds("120BPM workout"), (110, 130));
+        assert_eq!(extract_bpm_bounds("120 bpm groove"), (110, 130));
+        assert_eq!(extract_bpm_bounds("Chill 95 BPM, jazz"), (85, 105));
+    }
+
+    #[test]
+    fn filter_and_rank_enforces_bpm_with_non_empty_fallback() {
+        let tracks = vec![
+            sample_track("slow", 70, "Jazz"),
+            sample_track("mid", 120, "Electronic"),
+            sample_track("fast", 150, "Electronic"),
+        ];
+
+        let matched = filter_and_rank_locally(&tracks, 110, 130, &[], None, None, None, 8);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, "mid");
+
+        // When zero tracks match BPM range, fall back to base_filtered so playlist is non-empty
+        let fallback = filter_and_rank_locally(&tracks, 180, 200, &[], None, None, None, 8);
+        assert_eq!(fallback.len(), 3);
+    }
 }

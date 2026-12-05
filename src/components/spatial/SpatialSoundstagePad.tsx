@@ -43,6 +43,11 @@ export const SpatialSoundstagePad: React.FC<SpatialSoundstagePadProps> = ({
   const [draftRadius, setDraftRadius] = useState<number>(config.radiusMeters);
   const [selectedSpeakerId, setSelectedSpeakerId] = useState<string>('FR');
 
+  const latestConfigRef = useRef<SpatialConfig>(config);
+  useEffect(() => {
+    latestConfigRef.current = config;
+  }, [config]);
+
   const draftRef = useRef({
     azimuthDeg: config.azimuthDeg,
     elevationDeg: config.elevationDeg,
@@ -64,22 +69,32 @@ export const SpatialSoundstagePad: React.FC<SpatialSoundstagePadProps> = ({
 
   const commit = useCallback(
     (patch: Partial<SpatialConfig>) => {
-      void onUpdateConfig({
-        ...config,
+      const next: SpatialConfig = {
+        ...latestConfigRef.current,
         ...patch,
-      });
+      };
+      latestConfigRef.current = next;
+      void onUpdateConfig(next);
     },
-    [config, onUpdateConfig]
+    [onUpdateConfig]
   );
+
+  const pointerToStageCoords = useCallback((clientX: number, clientY: number) => {
+    const svg = svgRef.current;
+    if (!svg) return null;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return {
+      x: ((clientX - rect.left) / rect.width) * PAD_SIZE,
+      y: ((clientY - rect.top) / rect.height) * PAD_SIZE,
+    };
+  }, []);
 
   const updateFromPointer = useCallback(
     (clientX: number, clientY: number, shiftHeld: boolean) => {
-      const svg = svgRef.current;
-      if (!svg) return;
-      const rect = svg.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      const x = ((clientX - rect.left) / rect.width) * PAD_SIZE;
-      const y = ((clientY - rect.top) / rect.height) * PAD_SIZE;
+      const coords = pointerToStageCoords(clientX, clientY);
+      if (!coords) return;
+      const { x, y } = coords;
 
       const nextAz = stage2DToAzimuthDeg(x, y, CX, CY);
       const distPx = Math.hypot(x - CX, y - CY);
@@ -100,13 +115,24 @@ export const SpatialSoundstagePad: React.FC<SpatialSoundstagePadProps> = ({
         draftRef.current = { ...draftRef.current, azimuthDeg: nextAz, radiusMeters: nextRad };
       }
     },
-    []
+    [pointerToStageCoords]
   );
+
+  const releaseCaptureAndClearDrag = useCallback((pointerId: number) => {
+    const svg = svgRef.current;
+    if (svg && typeof svg.hasPointerCapture === 'function' && svg.hasPointerCapture(pointerId)) {
+      svg.releasePointerCapture(pointerId);
+    }
+    setDraggingHandle(null);
+  }, []);
 
   const handlePadPointerDown = (e: React.PointerEvent<SVGGElement | SVGSVGElement>) => {
     if (disabled) return;
     e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    const svg = svgRef.current;
+    if (svg && typeof svg.setPointerCapture === 'function') {
+      svg.setPointerCapture(e.pointerId);
+    }
     setDraggingHandle('focus');
     updateFromPointer(e.clientX, e.clientY, e.shiftKey);
   };
@@ -117,16 +143,18 @@ export const SpatialSoundstagePad: React.FC<SpatialSoundstagePadProps> = ({
   };
 
   const handlePadPointerUp = (e: React.PointerEvent<SVGGElement | SVGSVGElement>) => {
-    if (draggingHandle !== 'focus') return;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-    setDraggingHandle(null);
+    if (draggingHandle === null) return;
+    releaseCaptureAndClearDrag(e.pointerId);
     commit({
       azimuthDeg: draftRef.current.azimuthDeg,
       elevationDeg: draftRef.current.elevationDeg,
       radiusMeters: draftRef.current.radiusMeters,
     });
+  };
+
+  const handlePadPointerCancel = (e: React.PointerEvent<SVGGElement | SVGSVGElement>) => {
+    if (draggingHandle === null) return;
+    releaseCaptureAndClearDrag(e.pointerId);
   };
 
   // Focus virtual speaker projection
@@ -206,7 +234,7 @@ export const SpatialSoundstagePad: React.FC<SpatialSoundstagePadProps> = ({
               onPointerDown={handlePadPointerDown}
               onPointerMove={handlePadPointerMove}
               onPointerUp={handlePadPointerUp}
-              onPointerCancel={handlePadPointerUp}
+              onPointerCancel={handlePadPointerCancel}
               className={`block w-full select-none ${
                 disabled ? 'cursor-not-allowed' : draggingHandle ? 'cursor-grabbing' : 'cursor-grab'
               }`}

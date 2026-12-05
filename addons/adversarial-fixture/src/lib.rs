@@ -33,13 +33,19 @@ pub fn echo_benign(input: String) -> FnResult<String> {
     Ok(serde_json::to_string(&out)?)
 }
 
-/// Adversarial CPU loop testing fuel exhaustion and timeout
+/// Adversarial CPU loop testing fuel exhaustion and timeout, with an explicit
+/// iteration cap so an unconstrained guest execution cannot hang indefinitely.
 #[plugin_fn]
 pub fn infinite_loop(_input: String) -> FnResult<String> {
+    const MAX_ITERATIONS: u64 = 50_000_000;
     let mut x: u64 = 1;
-    loop {
-        x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407));
+    for _ in 0..MAX_ITERATIONS {
+        x = std::hint::black_box(
+            x.wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407),
+        );
     }
+    Err(Error::msg(format!("CPU loop iteration cap reached (state: {x})")).into())
 }
 
 /// Adversarial memory bomb testing memory page caps
